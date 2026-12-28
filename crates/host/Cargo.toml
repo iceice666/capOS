@@ -1,0 +1,27 @@
+[package]
+name = "capos"
+description = "Host for capOS programs: runs a Wasm component whose only way out is the handlers it was given"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+cap-std = "4"
+capos-script.workspace = true
+clap = { version = "4", features = ["derive"] }
+httparse = "1"
+tempfile = "3"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = "0.23"
+similar = { version = "2", default-features = false, features = ["text"] }
+tar = { version = "0.4", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+wasmtime = { version = "52", default-features = false, features = ["component-model", "cranelift", "runtime", "std", "wat"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+libloading = "0.8"
+
+[dev-dependencies]
+wit-component = "0.264"

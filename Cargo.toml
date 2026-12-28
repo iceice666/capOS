@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/host", "crates/script", "guests/probe", "guests/reader"]
+# Guests are built for wasm32-unknown-unknown by the host's test helper and by
+# `just guests`, not by a plain `cargo build`.
+default-members = ["crates/host", "crates/script"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+capos-script = { path = "crates/script" }
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+lto = true

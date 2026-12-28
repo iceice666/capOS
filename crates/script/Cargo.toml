@@ -1,0 +1,7 @@
+[package]
+name = "capos-script"
+description = "The small command language run by the probe guest, and the front end that predicts which capabilities a script needs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

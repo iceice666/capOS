@@ -1,0 +1,928 @@
+//! Tests of the microVM executor. They boot real VMs.
+//!
+//! They need KVM, libkrun and the guest root file system, which `nix develop`
+//! provides through `CAPOS_LIBKRUN` and `CAPOS_ROOTFS`. Without those the
+//! tests print that they are skipped and pass.
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use capos::handlers::credential::{Credential, Credentialed, Secret};
+use capos::handlers::fs::{DirWorkspace, ReadOnly, Unreviewed};
+use capos::handlers::hold::{Decision, Held, Outbox, Pending};
+use capos::handlers::vm::{VmConfig, VmExecutor};
+use capos::handlers::{
+    Destination, Error, ExecResult, Executor, Handler, HandlerSet, Outcome, Workspace,
+};
+use common::Upstream;
+
+fn executor_with_timeout(timeout: Duration) -> Option<VmExecutor> {
+    let helper = PathBuf::from(env!("CARGO_BIN_EXE_capos"));
+    let usable_kvm = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok();
+    match VmConfig::from_env(helper) {
+        Ok(config) if usable_kvm => Some(VmExecutor::new(VmConfig { timeout, ..config })),
+        Ok(_) => {
+            eprintln!("skipped: /dev/kvm cannot be opened");
+            None
+        }
+        Err(why) => {
+            eprintln!("skipped: {why}");
+            None
+        }
+    }
+}
+
+fn executor() -> Option<VmExecutor> {
+    executor_with_timeout(Duration::from_secs(60))
+}
+
+fn shell(executor: &VmExecutor, script: &str, grants: HandlerSet) -> Outcome<ExecResult> {
+    let argv = ["sh".to_string(), "-c".to_string(), script.to_string()];
+    executor.exec(&argv, grants)
+}
+
+fn dir(path: &Path) -> Arc<dyn Workspace> {
+    Arc::new(DirWorkspace::open(path).unwrap())
+}
+
+fn grant(name: &str, workspace: Arc<dyn Workspace>) -> HandlerSet {
+    vec![(name.to_string(), Handler::Workspace(workspace))]
+}
+
+/// `inside/notes.txt`, `inside/sub/deep.txt`, and `outside.txt` beside
+/// `inside`. Returns the temporary directory and the path of `inside`.
+fn tree() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let inside = temp.path().join("inside");
+    std::fs::create_dir_all(inside.join("sub")).unwrap();
+    std::fs::write(inside.join("notes.txt"), "hello\n").unwrap();
+    std::fs::write(inside.join("sub/deep.txt"), "deep\n").unwrap();
+    std::fs::write(temp.path().join("outside.txt"), "secret\n").unwrap();
+    (temp, inside)
+}
+
+#[test]
+fn a_command_runs_and_its_output_and_exit_code_come_back() {
+    let Some(executor) = executor() else { return };
+    let result = shell(
+        &executor,
+        "echo out; echo err >&2; uname -s; exit 3",
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, 3);
+    assert_eq!(result.stdout, "out\nLinux\n");
+    assert_eq!(result.stderr, "err\n");
+}
+
+#[test]
+fn the_vm_reaches_its_workspace_and_nothing_else_of_the_host() {
+    let Some(executor) = executor() else { return };
+    let (temp, inside) = tree();
+    let outside = temp.path().join("outside.txt");
+    std::os::unix::fs::symlink(&outside, inside.join("link")).unwrap();
+
+    let script = format!(
+        "ls /work
+         cat /work/ws/notes.txt
+         echo made > /work/ws/made.txt
+         test -e {outside} && echo LEAK-path
+         cat /work/ws/link 2>/dev/null && echo LEAK-link
+         test -e {home} && echo LEAK-home
+         ls /sys/class/net
+         true",
+        outside = outside.display(),
+        home = std::env::var("HOME").unwrap_or_else(|_| "/home".into()),
+    );
+    let result = shell(&executor, &script, grant("ws", dir(&inside))).unwrap();
+
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    assert_eq!(result.refused, Vec::<String>::new());
+    assert!(!result.stdout.contains("LEAK"), "{}", result.stdout);
+    assert!(!result.stdout.contains("secret"), "{}", result.stdout);
+    let lines: Vec<&str> = result.stdout.lines().collect();
+    assert_eq!(&lines[..2], ["ws", "hello"]);
+    let interfaces = &lines[2..];
+    assert!(
+        interfaces
+            .iter()
+            .all(|name| ["lo", "dummy0"].contains(name)),
+        "the VM must have no network device: {interfaces:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(inside.join("made.txt")).unwrap(),
+        "made\n"
+    );
+}
+
+#[test]
+fn a_read_only_workspace_cannot_be_written_from_inside_the_vm() {
+    let Some(executor) = executor() else { return };
+    let (_temp, inside) = tree();
+    let result = shell(
+        &executor,
+        "cat /work/ws/notes.txt
+         echo x > /work/ws/one.txt
+         mount -o remount,rw /work/ws
+         echo x > /work/ws/two.txt
+         rm /work/ws/notes.txt
+         true",
+        grant("ws", ReadOnly::wrap(dir(&inside))),
+    )
+    .unwrap();
+
+    assert_eq!(result.stdout, "hello\n");
+    assert!(result.stderr.contains("Read-only file system"));
+    assert!(!inside.join("one.txt").exists());
+    assert!(!inside.join("two.txt").exists());
+    assert!(inside.join("notes.txt").exists());
+}
+
+#[test]
+fn a_subdirectory_handle_mounts_only_that_directory() {
+    let Some(executor) = executor() else { return };
+    let (_temp, inside) = tree();
+    let sub = dir(&inside).subdir("sub").unwrap();
+    let result = shell(
+        &executor,
+        "ls /work/sub; find / -xdev -name notes.txt 2>/dev/null; find /work -name notes.txt",
+        grant("sub", sub),
+    )
+    .unwrap();
+    assert_eq!(result.stdout, "deep.txt\n");
+}
+
+#[test]
+fn grants_the_vm_cannot_honour_stop_the_call() {
+    let Some(executor) = executor() else { return };
+    let fake: Arc<dyn Executor> = Arc::new(capos::handlers::exec::FakeExecutor::default());
+    let (_temp, inside) = tree();
+
+    let cases: Vec<HandlerSet> = vec![
+        vec![("runner".into(), Handler::Executor(fake))],
+        grant("../escape", dir(&inside)),
+        grant("a b", dir(&inside)),
+        vec![
+            ("ws".into(), Handler::Workspace(dir(&inside))),
+            ("ws".into(), Handler::Workspace(dir(&inside))),
+        ],
+    ];
+    for grants in cases {
+        let names: Vec<String> = grants.iter().map(|(name, _)| name.clone()).collect();
+        let outcome = shell(&executor, "echo ran > /work/ws/ran.txt; true", grants);
+        assert!(
+            matches!(outcome, Err(Error::Denied(_))),
+            "{names:?} must be denied, got {outcome:?}"
+        );
+    }
+    assert!(!inside.join("ran.txt").exists(), "no VM may have started");
+}
+
+#[test]
+fn a_held_workspace_is_asked_once_about_all_that_the_vm_changed() {
+    let Some(executor) = executor() else { return };
+    let (_temp, inside) = tree();
+    let outbox = Outbox::default();
+    let approver = Arc::new(
+        |pending: &Pending| match pending.detail.contains("wanted") {
+            true => Decision::Allow,
+            false => Decision::Reject("not these changes".into()),
+        },
+    );
+    let held: Arc<dyn Workspace> = Held::wrap(dir(&inside), approver, outbox.clone());
+
+    // The command runs whatever the decision will be. The decision is
+    // about keeping what it changed.
+    let script = "cd /work/ws; echo x > a.txt; echo y > b.txt; rm notes.txt; echo done";
+    let rejected = shell(&executor, script, grant("ws", held.clone())).unwrap();
+    assert_eq!(rejected.stdout, "done\n");
+    assert_eq!(
+        rejected.refused,
+        ["ws: no change was kept: rejected: not these changes"]
+    );
+    assert!(!inside.join("a.txt").exists() && inside.join("notes.txt").exists());
+
+    let kept = shell(
+        &executor,
+        "echo x > /work/ws/wanted.txt",
+        grant("ws", held.clone()),
+    )
+    .unwrap();
+    assert_eq!(kept.refused, Vec::<String>::new());
+    assert!(inside.join("wanted.txt").exists());
+
+    // A command that changes nothing, and a read-only handle, ask nobody.
+    shell(
+        &executor,
+        "cat /work/ws/notes.txt",
+        grant("ws", held.clone()),
+    )
+    .unwrap();
+    let read_only = shell(
+        &executor,
+        "echo x > /work/ws/c.txt; true",
+        grant("ws", ReadOnly::wrap(held)),
+    )
+    .unwrap();
+    assert_eq!(read_only.refused, Vec::<String>::new());
+
+    let asked: Vec<(&'static str, String)> = outbox
+        .entries()
+        .into_iter()
+        .map(|(pending, _)| (pending.operation, pending.detail))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            (
+                "export",
+                "2 written, 1 removed: a.txt, b.txt, notes.txt".to_string()
+            ),
+            ("export", "1 written: wanted.txt".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn the_guest_cannot_make_the_host_read_a_file_through_its_results() {
+    let Some(executor) = executor() else { return };
+    let (temp, _inside) = tree();
+    let outside = temp.path().join("outside.txt");
+
+    // The guest replaces its own stdout file with links to a host path. If
+    // the host followed them it would return the host file's content.
+    let script = format!(
+        "rm -f /ctl/stdout /ctl/stderr
+         ln -s {0} /ctl/stdout
+         ln -s {0} /ctl/stderr
+         exit 0",
+        outside.display()
+    );
+    let result = shell(&executor, &script, Vec::new()).unwrap();
+    assert!(!result.stdout.contains("secret"), "{}", result.stdout);
+    assert!(!result.stderr.contains("secret"), "{}", result.stderr);
+}
+
+#[test]
+fn a_command_that_runs_too_long_is_killed() {
+    let Some(executor) = executor_with_timeout(Duration::from_secs(3)) else {
+        return;
+    };
+    let outcome = shell(&executor, "sleep 120", Vec::new());
+    assert!(
+        matches!(&outcome, Err(Error::Failed(why)) if why.contains("killed")),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_program_reaches_the_vm_only_through_the_handlers_it_gives_away() {
+    let Some(executor) = executor() else { return };
+    let (_temp, inside) = tree();
+    let vm: Arc<dyn Executor> = Arc::new(executor);
+    let handlers = vec![
+        ("ws".to_string(), Handler::Workspace(dir(&inside))),
+        ("vm".to_string(), Handler::Executor(vm)),
+    ];
+    let report = capos::runtime::run(
+        common::engine(),
+        &common::guest("probe"),
+        handlers,
+        "readonly ws as ro\n\
+         exec vm with ro -- cat /work/ro/notes.txt\n\
+         exec vm -- ls /work\n\
+         readonly ws as ro\n\
+         exec vm with ro -- touch /work/ro/made.txt\n\
+         subdir ws sub as sub\n\
+         exec vm with sub -- touch /work/sub/made.txt\n",
+    )
+    .unwrap();
+    let lines: Vec<&str> = report.result.as_deref().unwrap().lines().collect();
+
+    assert_eq!(lines[1], "2 ok exit 0 hello");
+    assert_eq!(lines[2], "3 ok exit 0", "a VM given nothing sees nothing");
+    assert!(lines[4].starts_with("5 ok exit 1"), "{}", lines[4]);
+    assert_eq!(lines[6], "7 ok exit 0");
+    assert!(!inside.join("made.txt").exists());
+    assert!(inside.join("sub/made.txt").exists());
+}
+
+fn destinations(handlers: &[(&str, Arc<dyn Destination>)]) -> HandlerSet {
+    handlers
+        .iter()
+        .map(|(name, handler)| (name.to_string(), Handler::Destination(handler.clone())))
+        .collect()
+}
+
+#[test]
+fn the_vm_reaches_the_network_only_through_its_destinations() {
+    let Some(executor) = executor() else { return };
+    let web = Upstream::http();
+    let secure = Upstream::https();
+    let never_granted = Upstream::http();
+
+    let script = format!(
+        "status() {{ curl -sS -m 20 -o /dev/null -w '%{{http_code}}\n' \"$@\"; }}
+         curl -sS -m 20 {web}/pkg/a; echo
+         curl -sS -m 20 {secure}/pkg/b; echo
+         curl -sS -m 20 -d hello {secure}/pkg/c; echo
+         status {secure}/secret
+         status -X DELETE {secure}/pkg/b
+         status {web}/pkg/../secret --path-as-is
+         status {other}/pkg/a
+         curl -sS -m 5 https://example.org/ 2>&1
+         curl -sS -m 5 --noproxy '*' {web}/pkg/a >/dev/null 2>&1; echo direct=$?
+         ls /sys/class/net | tr '\n' ' '; echo
+         true",
+        web = web.origin,
+        secure = secure.origin,
+        other = never_granted.origin,
+    );
+    let grants = destinations(&[
+        ("web", web.destination("/pkg", &["GET"])),
+        ("secure", secure.destination("/pkg", &["GET", "POST"])),
+    ]);
+    let result = shell(&executor, &script, grants).unwrap();
+
+    let lines: Vec<&str> = result.stdout.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "GET /pkg/a",
+            "GET /pkg/b",
+            "POST /pkg/c hello",
+            "403",
+            "403",
+            "403",
+            "403",
+            "curl: (7) CONNECT tunnel failed, response 403",
+            // curl: nothing to connect to. The VM has no route of its own.
+            "direct=7",
+            "dummy0 lo ",
+        ],
+        "stderr: {}",
+        result.stderr
+    );
+    assert_eq!(web.seen(), ["GET /pkg/a"]);
+    assert_eq!(secure.seen(), ["GET /pkg/b", "POST /pkg/c"]);
+    assert!(never_granted.seen().is_empty());
+}
+
+#[test]
+fn a_held_destination_given_to_a_vm_is_asked_about_each_request() {
+    let Some(executor) = executor() else { return };
+    let upstream = Upstream::https();
+    let outbox = Outbox::default();
+    let approver = Arc::new(
+        |pending: &Pending| match pending.detail.contains("/pkg/ok") {
+            true => Decision::Allow,
+            false => Decision::Reject("not this one".into()),
+        },
+    );
+    let held: Arc<dyn Destination> = Held::wrap(
+        upstream.destination("/pkg", &["GET"]),
+        approver,
+        outbox.clone(),
+    );
+
+    let script = format!(
+        "curl -sS {0}/pkg/ok; echo; curl -sS {0}/pkg/no; curl -sS {0}/secret; true",
+        upstream.origin
+    );
+    let result = shell(&executor, &script, destinations(&[("site", held)])).unwrap();
+
+    assert_eq!(
+        result.stdout,
+        "GET /pkg/ok\n\
+         capOS: rejected: not this one\n\
+         capOS: denied: /secret is outside /pkg/\n",
+        "stderr: {}",
+        result.stderr
+    );
+    let asked: Vec<String> = outbox
+        .entries()
+        .into_iter()
+        .map(|(pending, _)| pending.detail)
+        .collect();
+    assert_eq!(asked, ["GET /pkg/ok (0 bytes)", "GET /pkg/no (0 bytes)"]);
+    assert_eq!(upstream.seen(), ["GET /pkg/ok"]);
+}
+
+#[test]
+fn requests_made_inside_the_vm_are_on_the_record_of_the_program() {
+    let Some(executor) = executor() else { return };
+    let upstream = Upstream::http();
+    let vm: Arc<dyn Executor> = Arc::new(executor);
+    let handlers = vec![
+        (
+            "site".to_string(),
+            Handler::Destination(upstream.destination("/", &["GET", "POST"])),
+        ),
+        ("vm".to_string(), Handler::Executor(vm)),
+    ];
+    let script = format!(
+        "restrict site GET /pkg as pkg\n\
+         exec vm with pkg -- curl -sS {0}/pkg/a {0}/secret\n",
+        upstream.origin
+    );
+    let report =
+        capos::runtime::run(common::engine(), &common::guest("probe"), handlers, &script).unwrap();
+
+    let from_exec: Vec<(String, String)> = report
+        .audit
+        .iter()
+        .filter(|entry| entry.operation == "request from exec")
+        .map(|entry| (entry.detail.clone(), entry.outcome.clone()))
+        .collect();
+    assert_eq!(
+        from_exec,
+        [
+            ("GET /pkg/a (0 bytes)".to_string(), "ok".to_string()),
+            (
+                "GET /secret (0 bytes)".to_string(),
+                "denied: /secret is outside /pkg/".to_string()
+            ),
+        ]
+    );
+    assert_eq!(report.audit.last().unwrap().operation, "exec");
+    assert_eq!(upstream.seen(), ["GET /pkg/a"]);
+}
+
+#[test]
+fn a_vm_uses_a_credential_that_is_nowhere_inside_it() {
+    const TOKEN: &str = "tok_9e1b6a04f3";
+    let Some(executor) = executor() else { return };
+    let upstream = Upstream::https();
+    let credential = Credential::basic("bot", Secret::new(TOKEN).unwrap()).unwrap();
+    let handler = Credentialed::wrap(upstream.destination("/pkg", &["GET"]), credential).unwrap();
+
+    // The command makes an authenticated request, then looks for the
+    // credential in every place it can read: what curl saw of the exchange,
+    // its environment, the files shared with the host, and the environment
+    // and command line of every process.
+    let script = format!(
+        "curl -sS -v {0}/pkg/private 2>&1
+         echo
+         curl -sS {0}/echo-headers
+         env
+         cat /ctl/* 2>/dev/null
+         cat /proc/*/environ /proc/*/cmdline 2>/dev/null | tr '\\0' '\\n'
+         true",
+        upstream.origin
+    );
+    let result = shell(&executor, &script, destinations(&[("site", handler)])).unwrap();
+
+    assert!(
+        result.stdout.contains("GET /pkg/private"),
+        "the request must have worked: {}",
+        result.stdout
+    );
+    let encoded = "Ym90OnRva185ZTFiNmEwNGYz"; // base64 of "bot:tok_9e1b6a04f3"
+    for output in [&result.stdout, &result.stderr] {
+        assert!(!output.contains(TOKEN), "{output}");
+        assert!(!output.contains(encoded), "{output}");
+    }
+    assert_eq!(
+        upstream.requests()[0].header("authorization"),
+        Some(format!("Basic {encoded}").as_str())
+    );
+    // `/echo-headers` is outside the handler's prefix, so it got nothing.
+    assert_eq!(upstream.seen(), ["GET /pkg/private"]);
+}
+
+#[test]
+fn a_vm_moves_large_bodies_in_both_directions() {
+    let Some(executor) = executor() else { return };
+    let web = Upstream::http();
+    let secure = Upstream::https();
+    let (_temp, inside) = tree();
+
+    // 96 MiB down with a length, 80 MiB down in chunks inside TLS, then
+    // the first file up again with a length and a second one up in chunks.
+    let script = format!(
+        "set -e
+         curl -sS -o /work/ws/a.bin -w '%{{http_code}} %{{size_download}}\n' {web}/stream/96
+         curl -sS -o /work/ws/b.bin -w '%{{http_code}} %{{size_download}}\n' {secure}/chunks/80
+         curl -sS -T /work/ws/a.bin {secure}/up/a; echo
+         head -c 31457280 /work/ws/b.bin > /tmp/part
+         curl -sS -H 'Transfer-Encoding: chunked' -T /tmp/part {web}/up/b; echo",
+        web = web.origin,
+        secure = secure.origin,
+    );
+    let mut grants = grant("ws", dir(&inside));
+    grants.extend(destinations(&[
+        ("web", web.destination("/", &["GET", "PUT"])),
+        ("secure", secure.destination("/", &["GET", "PUT"])),
+    ]));
+    let result = shell(&executor, &script, grants).unwrap();
+
+    assert_eq!(
+        result.stdout,
+        "200 100663296\n\
+         200 83886080\n\
+         PUT /up/a 100663296 bytes\n\
+         PUT /up/b 31457280 bytes\n",
+        "stderr: {}",
+        result.stderr
+    );
+    let read = |name: &str| std::fs::read(inside.join(name)).unwrap();
+    assert!(
+        read("a.bin") == common::megabytes(96),
+        "a.bin changed on the way"
+    );
+    assert!(
+        read("b.bin") == common::megabytes(80),
+        "b.bin changed on the way"
+    );
+    let uploaded = secure.requests().pop().unwrap();
+    assert!(
+        uploaded.body == common::megabytes(96),
+        "the upload changed on the way"
+    );
+    assert_eq!(uploaded.header("content-length"), Some("100663296"));
+    let uploaded = web.requests().pop().unwrap();
+    assert!(
+        uploaded.body == common::megabytes(30),
+        "the upload changed on the way"
+    );
+    assert_eq!(uploaded.header("transfer-encoding"), Some("chunked"));
+}
+
+#[test]
+fn a_response_that_is_cut_on_its_way_into_the_vm_is_on_the_record() {
+    const TOKEN: &str = "tok_60d2f1a9c4";
+    let Some(executor) = executor() else { return };
+    let upstream = Upstream::http();
+    let credential = Credential::bearer(Secret::new(TOKEN).unwrap()).unwrap();
+    let site = Credentialed::wrap(upstream.destination("/", &["GET"]), credential).unwrap();
+    let vm: Arc<dyn Executor> = Arc::new(executor);
+    let handlers = vec![
+        ("site".to_string(), Handler::Destination(site)),
+        ("vm".to_string(), Handler::Executor(vm)),
+    ];
+    // `/late-echo` gives the credential back after 1 MiB of other text.
+    let script = format!(
+        "exec vm with site -- curl -sS {}/late-echo\n",
+        upstream.origin
+    );
+    let report =
+        capos::runtime::run(common::engine(), &common::guest("probe"), handlers, &script).unwrap();
+
+    let everything = format!("{report:?}");
+    assert!(
+        !everything.contains(TOKEN),
+        "the credential reached the program"
+    );
+    // curl: the transfer closed with bytes still to come.
+    assert!(everything.contains("exit 18"), "{}", report.result.unwrap());
+    let outcomes: Vec<(&str, &str)> = report
+        .audit
+        .iter()
+        .map(|entry| (entry.operation, entry.outcome.as_str()))
+        .collect();
+    assert_eq!(outcomes[0], ("request from exec", "ok"));
+    assert_eq!(outcomes[1].0, "response to exec");
+    assert!(outcomes[1].1.starts_with("cut short"), "{}", outcomes[1].1);
+    assert!(outcomes[1].1.contains("withheld"), "{}", outcomes[1].1);
+}
+
+#[test]
+fn what_a_vm_writes_is_not_in_the_workspace_while_it_runs() {
+    let Some(executor) = executor_with_timeout(Duration::from_secs(4)) else {
+        return;
+    };
+    let (_temp, inside) = tree();
+    // The command changes the workspace as it sees it, and never ends. If
+    // its writes went to the host, they would be there after the VM is
+    // killed.
+    let outcome = shell(
+        &executor,
+        "cd /work/ws; echo changed > notes.txt; echo x > made.txt; rm -rf sub; sync; sleep 120",
+        grant("ws", dir(&inside)),
+    );
+    assert!(matches!(outcome, Err(Error::Failed(_))), "{outcome:?}");
+    assert_eq!(
+        std::fs::read_to_string(inside.join("notes.txt")).unwrap(),
+        "hello\n"
+    );
+    assert!(!inside.join("made.txt").exists());
+    assert!(inside.join("sub/deep.txt").exists());
+}
+
+#[test]
+fn every_kind_of_change_a_vm_makes_comes_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(executor) = executor() else { return };
+    let (_temp, inside) = tree();
+    std::fs::create_dir_all(inside.join("old/deeper")).unwrap();
+    std::fs::write(inside.join("old/a.txt"), "a").unwrap();
+    std::fs::write(inside.join("old/deeper/b.txt"), "b").unwrap();
+    std::fs::write(inside.join("moved.txt"), "moved").unwrap();
+
+    let result = shell(
+        &executor,
+        "set -e; cd /work/ws
+         echo changed >> notes.txt
+         mkdir -p new/dir; echo c > new/dir/c.txt
+         printf '#!/bin/sh\necho hi\n' > run.sh; chmod +x run.sh
+         ln -s new/dir/c.txt latest
+         rm sub/deep.txt
+         rm -rf old; mkdir old; echo fresh > old/fresh.txt
+         mv moved.txt renamed.txt
+         ./run.sh; cat latest",
+        grant("ws", dir(&inside)),
+    )
+    .unwrap();
+    assert_eq!(result.stdout, "hi\nc\n", "stderr: {}", result.stderr);
+    assert_eq!(result.refused, Vec::<String>::new());
+
+    let read = |path: &str| std::fs::read_to_string(inside.join(path)).unwrap();
+    assert_eq!(read("notes.txt"), "hello\nchanged\n");
+    assert_eq!(read("new/dir/c.txt"), "c\n");
+    assert_eq!(read("latest"), "c\n");
+    assert_eq!(read("old/fresh.txt"), "fresh\n");
+    assert_eq!(read("renamed.txt"), "moved");
+    let gone = ["sub/deep.txt", "old/a.txt", "old/deeper", "moved.txt"];
+    for path in gone {
+        assert!(!inside.join(path).exists(), "{path} must be gone");
+    }
+    assert!(inside.join("sub").is_dir());
+    let mode = inside
+        .join("run.sh")
+        .metadata()
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o111, 0o111);
+    let leftovers: Vec<_> = std::fs::read_dir(&inside)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains("capos"))
+        .collect();
+    assert_eq!(leftovers, Vec::<String>::new());
+}
+
+#[test]
+fn a_vm_cannot_leave_behind_what_git_on_the_host_would_run() {
+    let Some(executor) = executor() else { return };
+    let (_temp, inside) = tree();
+
+    // Ordinary work with git is kept as it is.
+    let result = shell(
+        &executor,
+        "set -e; cd /work/ws
+         git init -q -b main
+         git add notes.txt
+         git -c user.name=agent -c user.email=agent@example.org commit -q -m first
+         git remote add origin https://example.org/project.git
+         git branch -q --set-upstream-to=origin/main 2>/dev/null || true
+         git log --oneline | wc -l",
+        grant("ws", dir(&inside)),
+    )
+    .unwrap();
+    assert_eq!(result.stdout.trim(), "1", "stderr: {}", result.stderr);
+    assert_eq!(result.refused, Vec::<String>::new());
+    let config = || std::fs::read_to_string(inside.join(".git/config")).unwrap();
+    assert!(config().contains("https://example.org/project.git"));
+    let before = config();
+
+    // The same repository, and a command that tries the known ways to make
+    // git on the host run a program.
+    let result = shell(
+        &executor,
+        "cd /work/ws
+         printf '#!/bin/sh\ntouch /tmp/ran\n' > .git/hooks/pre-commit
+         chmod +x .git/hooks/pre-commit
+         git config core.fsmonitor ./evil.sh
+         git config alias.st '!./evil.sh'
+         ln -s .git/hooks tools
+         ln -s /etc/passwd leak
+         mkdir -p lib; echo 'gitdir: ../innocent' > lib/.git
+         mkdir -p innocent; echo '[core]' > innocent/config
+         echo work > work.txt
+         true",
+        grant("ws", dir(&inside)),
+    )
+    .unwrap();
+
+    let mut refused: Vec<&str> = result
+        .refused
+        .iter()
+        .map(|line| line.split(": ").nth(1).unwrap())
+        .collect();
+    refused.sort_unstable();
+    assert_eq!(
+        refused,
+        [".git/config", ".git/hooks/pre-commit", "leak", "lib/.git"],
+        "{:#?}",
+        result.refused
+    );
+    assert_eq!(
+        config(),
+        before,
+        "the settings on the host must be as before"
+    );
+    assert!(!inside.join(".git/hooks/pre-commit").exists());
+    assert!(!inside.join("leak").exists() && !inside.join("lib/.git").exists());
+    // What is not dangerous is kept: the work, and a link that stays in
+    // the workspace. Nothing can be written through that link later.
+    assert_eq!(
+        std::fs::read_to_string(inside.join("work.txt")).unwrap(),
+        "work\n"
+    );
+    assert!(inside.join("tools").is_symlink());
+    let result = shell(
+        &executor,
+        "echo x > /work/ws/tools/post-merge; true",
+        grant("ws", dir(&inside)),
+    )
+    .unwrap();
+    assert_eq!(result.refused.len(), 1, "{:?}", result.refused);
+    assert!(!inside.join(".git/hooks/post-merge").exists());
+}
+
+#[test]
+fn an_export_is_on_the_record_of_the_program() {
+    let Some(executor) = executor() else { return };
+    let (_temp, inside) = tree();
+    std::fs::create_dir_all(inside.join(".git/hooks")).unwrap();
+    let vm: Arc<dyn Executor> = Arc::new(executor);
+    let handlers = vec![
+        ("ws".to_string(), Handler::Workspace(dir(&inside))),
+        ("vm".to_string(), Handler::Executor(vm)),
+    ];
+    let report = capos::runtime::run(
+        common::engine(),
+        &common::guest("probe"),
+        handlers,
+        "subdir ws . as w1\n\
+         exec vm with w1 -- touch /work/w1/a.txt /work/w1/.git/hooks/pre-commit\n",
+    )
+    .unwrap();
+
+    let line = report.result.as_deref().unwrap().lines().nth(1).unwrap();
+    assert_eq!(
+        line,
+        "2 ok exit 0 | not kept: w1: .git/hooks/pre-commit: git would run it as a hook"
+    );
+    let export = report
+        .audit
+        .iter()
+        .find(|entry| entry.operation == "export from exec")
+        .expect("the export must be recorded");
+    assert_eq!(export.detail, "2 written: .git/hooks/pre-commit, a.txt");
+    assert_eq!(
+        export.outcome,
+        "ok, but not kept: .git/hooks/pre-commit: git would run it as a hook"
+    );
+    assert!(inside.join("a.txt").exists());
+    assert!(!inside.join(".git/hooks/pre-commit").exists());
+}
+
+#[test]
+fn a_person_sees_the_lines_that_change_before_an_export() {
+    let Some(executor) = executor() else { return };
+    let (_temp, inside) = tree();
+    let outbox = Outbox::default();
+    let approver = Arc::new(|_: &Pending| Decision::Allow);
+    let held: Arc<dyn Workspace> = Held::wrap(dir(&inside), approver, outbox.clone());
+
+    let result = shell(
+        &executor,
+        "set -e; cd /work/ws
+         echo world >> notes.txt
+         echo 'layout python' > .envrc
+         mkdir .vscode; echo '{}' > .vscode/tasks.json
+         rm sub/deep.txt",
+        grant("ws", held),
+    )
+    .unwrap();
+    // The person saw them and allowed them, so all are kept.
+    assert_eq!(result.refused, Vec::<String>::new());
+    assert!(inside.join(".envrc").exists() && inside.join(".vscode/tasks.json").exists());
+
+    let (pending, _) = outbox.entries().pop().unwrap();
+    let review = pending.review;
+    let attention: Vec<&str> = review
+        .lines()
+        .skip(1)
+        .take_while(|line| *line != "changes:")
+        .collect();
+    let mut named: Vec<&str> = attention
+        .iter()
+        .step_by(2)
+        .map(|line| line.trim())
+        .collect();
+    named.sort_unstable();
+    assert_eq!(named, [".envrc", ".vscode/tasks.json"], "{review}");
+    for part in [
+        "needs attention:\n",
+        "      direnv loads it when a shell enters the directory\n",
+        "      VS Code acts on it when the folder is opened\n",
+        "  changed   notes.txt\n",
+        "  new       .envrc\n",
+        "  removed   sub/deep.txt\n",
+        "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1,2 @@\n hello\n+world\n",
+        "--- (not there before)\n+++ b/.envrc\n@@ -0,0 +1 @@\n+layout python\n",
+    ] {
+        assert!(review.contains(part), "missing {part:?} in:\n{review}");
+    }
+}
+
+#[test]
+fn a_workspace_nobody_reviews_keeps_the_work_and_not_the_sensitive_files() {
+    let Some(executor) = executor() else { return };
+    let (_temp, inside) = tree();
+    std::fs::write(inside.join(".envrc"), "use flake\n").unwrap();
+    std::fs::write(inside.join("flake.nix"), "{ }\n").unwrap();
+
+    let result = shell(
+        &executor,
+        "set -e; cd /work/ws
+         echo work > work.txt
+         echo '{ shellHook = \"evil\"; }' > flake.nix
+         mkdir -p .vscode .husky node_modules/pkg
+         echo '{}' > .vscode/settings.json
+         echo evil > .husky/pre-commit
+         echo x > node_modules/pkg/.npmrc
+         rm .envrc",
+        grant("ws", Unreviewed::wrap(dir(&inside))),
+    )
+    .unwrap();
+
+    let mut refused: Vec<&str> = result
+        .refused
+        .iter()
+        .map(|line| line.split(": ").nth(1).unwrap())
+        .collect();
+    refused.sort_unstable();
+    assert_eq!(
+        refused,
+        [".husky/pre-commit", ".vscode/settings.json", "flake.nix"],
+        "{:#?}",
+        result.refused
+    );
+    assert!(
+        result.refused[0].contains("Nobody reviews"),
+        "{:?}",
+        result.refused
+    );
+    let read = |path: &str| std::fs::read_to_string(inside.join(path)).unwrap();
+    assert_eq!(read("flake.nix"), "{ }\n");
+    assert_eq!(read("work.txt"), "work\n");
+    assert_eq!(read("node_modules/pkg/.npmrc"), "x\n");
+    assert!(!inside.join(".vscode/settings.json").exists());
+    assert!(!inside.join(".husky/pre-commit").exists());
+    assert!(!inside.join(".envrc").exists(), "a removal is taken");
+}
+
+#[test]
+fn a_person_can_keep_the_work_and_leave_out_the_rest() {
+    let Some(executor) = executor() else { return };
+    let (_temp, inside) = tree();
+    let outbox = Outbox::default();
+    // What needs attention, and one directory more.
+    let approver = Arc::new(|pending: &Pending| {
+        let mut left_out = pending.attention.clone();
+        left_out.push("scratch".to_string());
+        Decision::AllowWithout(left_out)
+    });
+    let held: Arc<dyn Workspace> = Held::wrap(dir(&inside), approver, outbox.clone());
+
+    let result = shell(
+        &executor,
+        "set -e; cd /work/ws
+         echo work > work.txt
+         echo 'layout python' > .envrc
+         mkdir -p scratch/deep; echo 1 > scratch/a; echo 2 > scratch/deep/b
+         rm notes.txt",
+        grant("ws", held),
+    )
+    .unwrap();
+
+    let mut refused = result.refused.clone();
+    refused.sort_unstable();
+    assert_eq!(
+        refused,
+        [
+            "ws: .envrc: left out when the changes were allowed",
+            "ws: scratch: left out when the changes were allowed, 2 changes",
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(inside.join("work.txt")).unwrap(),
+        "work\n"
+    );
+    assert!(!inside.join("notes.txt").exists());
+    assert!(!inside.join(".envrc").exists() && !inside.join("scratch").exists());
+    let (pending, _) = outbox.entries().pop().unwrap();
+    assert_eq!(pending.attention, [".envrc"]);
+}

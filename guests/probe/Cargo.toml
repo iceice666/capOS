@@ -1,0 +1,12 @@
+[package]
+name = "capos-guest-probe"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+capos-script.workspace = true
+wit-bindgen.workspace = true

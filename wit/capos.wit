@@ -1,0 +1,87 @@
+package capos:sandbox@0.1.0;
+
+/// Every effect a program can have on the outside world.
+///
+/// Each capability is a resource: an unforgeable handle that the host gives
+/// to the program. A program has no other imports, so an effect it holds no
+/// handle for cannot happen.
+interface caps {
+    variant error {
+        /// The handle does not carry this authority.
+        denied(string),
+        /// The target does not exist.
+        not-found(string),
+        /// The effect was held for a decision and the decision was "no".
+        rejected(string),
+        /// The effect was allowed, but failed.
+        failed(string),
+    }
+
+    /// Authority over one directory tree.
+    resource workspace {
+        describe: func() -> string;
+        %list: func(path: string) -> result<list<string>, error>;
+        read: func(path: string) -> result<list<u8>, error>;
+        write: func(path: string, data: list<u8>) -> result<_, error>;
+        /// A new handle to the same tree that cannot write.
+        read-only: func() -> workspace;
+        /// A new handle limited to a directory inside this tree.
+        subdir: func(path: string) -> result<workspace, error>;
+    }
+
+    /// Header names and values, in order. A name may be there more than once.
+    type headers = list<tuple<string, string>>;
+
+    record response {
+        status: u16,
+        headers: headers,
+        body: list<u8>,
+    }
+
+    /// Authority to send some HTTP methods to paths under one prefix of one
+    /// origin.
+    resource destination {
+        describe: func() -> string;
+        /// Sends one request. The handler sets the headers that say where
+        /// the request goes and how long it is (`host`, `content-length` and
+        /// the like); values given for those are ignored.
+        request: func(method: string, path: string, headers: headers, body: option<list<u8>>) -> result<response, error>;
+        /// A new handle with fewer methods, a longer prefix, or both.
+        restrict: func(methods: list<string>, path-prefix: string) -> result<destination, error>;
+    }
+
+    record exec-result {
+        exit-code: s32,
+        stdout: string,
+        stderr: string,
+        /// Changes the program made to a workspace it was given that were
+        /// not kept, each with the name of the workspace and the reason.
+        refused: list<string>,
+    }
+
+    /// Authority to run a program that the effect system cannot see into.
+    resource executor {
+        describe: func() -> string;
+        /// Runs `argv` with exactly the handlers in `grants`. The handles are
+        /// moved: the caller gives them away.
+        exec: func(argv: list<string>, grants: handler-set) -> result<exec-result, error>;
+    }
+
+    variant capability {
+        workspace(workspace),
+        destination(destination),
+        executor(executor),
+    }
+
+    /// A named set of handlers. Passing a capability is passing a handler.
+    type handler-set = list<tuple<string, capability>>;
+}
+
+world program {
+    use caps.{handler-set};
+
+    import caps;
+
+    /// `handlers` is all the authority the program gets. `input` is data.
+    export run: func(handlers: handler-set, input: string) -> result<string, string>;
+}
