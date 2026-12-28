@@ -1,0 +1,116 @@
+{
+  description = "capOS: a capability-based sandbox for AI agents";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs =
+    {
+      nixpkgs,
+      rust-overlay,
+      ...
+    }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+        "x86_64-darwin"
+      ];
+      forEachSystem =
+        f:
+        nixpkgs.lib.genAttrs systems (
+          system:
+          f (
+            import nixpkgs {
+              inherit system;
+              overlays = [ rust-overlay.overlays.default ];
+            }
+          )
+        );
+
+      # The root file system of the microVM that `exec` runs commands in. It
+      # holds only the closure of the tools below, not the host's Nix store.
+      guestRootfs =
+        pkgs:
+        let
+          env = pkgs.buildEnv {
+            name = "capos-guest-env";
+            paths = [
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.gitMinimal
+              pkgs.gnugrep
+              pkgs.gnused
+              pkgs.findutils
+              # Packs the changes of a workspace, with the marks overlayfs
+              # leaves for removed files.
+              pkgs.gnutar
+              pkgs.curl
+              # Carries the guest's proxy connections over vsock.
+              pkgs.socat
+              pkgs.busybox
+            ];
+            pathsToLink = [ "/bin" ];
+            ignoreCollisions = true;
+          };
+          closure = pkgs.closureInfo { rootPaths = [ env ]; };
+        in
+        pkgs.runCommand "capos-guest-rootfs" { } ''
+          mkdir -p $out/{dev,proc,sys,tmp,work,ctl,layers,etc,root,run,usr,nix/store}
+          xargs -a ${closure}/store-paths cp -a -t $out/nix/store
+          ln -s ${env}/bin $out/bin
+          ln -s ${env}/bin $out/usr/bin
+          echo 'root:x:0:0:root:/root:/bin/sh' > $out/etc/passwd
+          echo 'root:x:0:' > $out/etc/group
+          install -m 0555 ${./guest/init.sh} $out/capos-init
+        '';
+    in
+    {
+      packages = forEachSystem (
+        pkgs:
+        pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          guest-rootfs = guestRootfs pkgs;
+        }
+      );
+
+      devShells = forEachSystem (
+        pkgs:
+        let
+          # Guests are built for wasm32-unknown-unknown so that they cannot
+          # link against WASI: every import must come from capos:sandbox.
+          rust = pkgs.rust-bin.stable.latest.default.override {
+            extensions = [
+              "rust-src"
+              "rust-analyzer"
+            ];
+            targets = [ "wasm32-unknown-unknown" ];
+          };
+        in
+        {
+          default = pkgs.mkShell (
+            {
+              packages = [
+                rust
+                pkgs.wasm-tools
+                pkgs.just
+              ];
+            }
+            # The microVM executor loads libkrun at run time and boots the
+            # root file system above. nixpkgs has libkrun for Linux only.
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              CAPOS_LIBKRUN = "${pkgs.libkrun}/lib/libkrun.so";
+              CAPOS_ROOTFS = "${guestRootfs pkgs}";
+            }
+          );
+        }
+      );
+
+      formatter = forEachSystem (pkgs: pkgs.nixfmt);
+    };
+}

@@ -1,0 +1,85 @@
+#!/bin/sh
+# First program run inside a capOS microVM.
+#
+# The host shares a control directory as the virtiofs tag `capos-ctl`. It
+# holds:
+#   mounts   one line per granted workspace: "<virtiofs tag> <name> <ro|rw>"
+#   changes  an empty directory. For each `rw` workspace this script leaves
+#            `<tag>.tar` there: what the command changed in it
+#   run.sh   the command to run
+#   ca.pem   only when the VM was granted a destination: the certificate of
+#            the host's proxy, which is then the VM's only way out
+# This script writes stdout, stderr and the exit code back into it.
+export PATH=/bin
+
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -t tmpfs tmpfs /work
+mount -t virtiofs capos-ctl /ctl || exit 125
+
+fail() {
+    echo "capos-init: $1" > /ctl/stderr
+    echo 125 > /ctl/exit
+    exit 125
+}
+
+# Every workspace is shared read-only. One that takes changes gets a layer
+# on top, in memory, which holds everything the command writes. The host
+# reads that layer afterwards and decides what to keep.
+mount -t tmpfs -o size=75%,mode=0700 tmpfs /layers || fail "cannot mount /layers"
+while read -r tag name mode; do
+    mkdir -p "/work/$name" || fail "cannot create /work/$name"
+    if [ "$mode" = rw ]; then
+        mkdir -p "/layers/$tag/below" "/layers/$tag/above" "/layers/$tag/scratch"
+        mount -t virtiofs -o ro "$tag" "/layers/$tag/below" || fail "cannot mount $name"
+        # The three features that are turned off would leave marks in the
+        # layer that say "the content is somewhere else".
+        mount -t overlay overlay -o "lowerdir=/layers/$tag/below,upperdir=/layers/$tag/above,workdir=/layers/$tag/scratch,redirect_dir=off,metacopy=off,index=off" \
+            "/work/$name" || fail "cannot put a layer on $name"
+    else
+        mount -t virtiofs -o ro "$tag" "/work/$name" || fail "cannot mount $name"
+    fi
+done < /ctl/mounts
+
+if [ -f /ctl/ca.pem ]; then
+    # There is no network device. Programs reach the host's proxy through a
+    # local port that socat carries over vsock.
+    ip link set lo up
+    socat TCP-LISTEN:3128,bind=127.0.0.1,fork,reuseaddr VSOCK-CONNECT:2:1024 &
+    tries=0
+    until (exec 3<>/dev/tcp/127.0.0.1/3128) 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -gt 50 ] && fail "the proxy forwarder did not start"
+        sleep 0.1
+    done
+    for name in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do
+        export "$name=http://127.0.0.1:3128"
+    done
+    # The proxy answers every TLS connection itself, so its certificate is
+    # the only one to trust.
+    for name in SSL_CERT_FILE CURL_CA_BUNDLE GIT_SSL_CAINFO CARGO_HTTP_CAINFO \
+        NODE_EXTRA_CA_CERTS REQUESTS_CA_BUNDLE; do
+        export "$name=/ctl/ca.pem"
+    done
+fi
+
+cd /work
+/bin/sh /ctl/run.sh > /ctl/stdout 2> /ctl/stderr
+status=$?
+
+# Hand over the layers. A removed file is a device 0,0 in a layer, and a
+# replaced directory carries the mark `trusted.overlay.opaque`; tar keeps
+# both. The other two marks are kept so that the host can refuse an entry
+# that has one. A file with more than one name is stored once under each
+# name.
+cd /
+while read -r tag name mode; do
+    [ "$mode" = rw ] || continue
+    tar --xattrs --hard-dereference \
+        --xattrs-include=trusted.overlay.opaque \
+        --xattrs-include=trusted.overlay.redirect \
+        --xattrs-include=trusted.overlay.metacopy \
+        -C "/layers/$tag/above" -cf "/ctl/changes/$tag.tar" . 2>> /ctl/stderr
+done < /ctl/mounts
+
+echo "$status" > /ctl/exit
+sync
