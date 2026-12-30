@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
         CHECK(krun_add_vsock_port(ctx, 1024, argv[1]));
     }
     CHECK(krun_add_virtiofs3(ctx, "/dev/root", "root", 0, true));
-    CHECK(krun_add_virtiofs3(ctx, "ws0", "input", 0, true));
+    CHECK(krun_add_virtiofs3(ctx, "ws0", "ws0", 0, true));
     CHECK(krun_add_virtiofs3(ctx, "capos-ctl", "control", 0, false));
     CHECK(krun_set_workdir(ctx, "/"));
     const char *empty[] = {NULL};

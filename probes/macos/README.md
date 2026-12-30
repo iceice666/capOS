@@ -1,12 +1,36 @@
-# Apple Silicon microVM probe
+# Apple Silicon microVM
 
-This standalone probe tests the [proposed Darwin backend](../../docs/general-purpose-execution.md)
-without sharing the checkout or starting the capOS runtime.
+## Build and run from the repository root
 
-## Run from the repository root
+Use native Apple Silicon macOS with Nix, Homebrew and Xcode command line
+tools. If you already have Homebrew's `libkrun@1` and `libkrunfw@5` installed
+or the bottles listed below cached, skip the fetch.
 
 ```sh
 brew fetch --deps libkrun@1
+nix develop -c just macos
+target/capos run target/guests/probe.wasm \
+    --vm runner --input 'exec runner -- uname -sm'
+```
+
+Expect `exit 0 Linux aarch64`. The launcher works outside the Nix shell.
+Run `just macos` inside `nix develop` again after changing the host, guests,
+rootfs or checkout location. The launcher records absolute paths at build
+time and preserves the current working directory for workspace arguments.
+
+The build prefers the versioned Homebrew libraries under `brew --prefix`.
+Otherwise it copies four dylibs from cached bottles into `target/macos-libs`.
+This avoids extracting archives on each run. The unversioned 2.x API
+differs. Only the signed helper receives the library search path.
+The full suite used cached bottles. The installed layout was tested
+with a temporary Homebrew prefix populated from those same libraries.
+A real Homebrew installation remains unverified.
+
+## Standalone probe
+
+To test the hypervisor with a tiny Linux executable and a C host, run
+
+```sh
 ./probes/macos/from-cache.sh
 ```
 
@@ -14,10 +38,9 @@ The cache script expects the exact bottle versions listed below. Skip the
 fetch if already cached. Homebrew may resolve newer versions over time.
 This script extracts temporary copies and leaves Homebrew installations alone.
 For an installed libkrun@1 and libkrunfw@5, use `./probes/macos/run.sh` directly.
-The installed layout has not been tested here. The unversioned 2.x API differs.
 
 Requires Xcode command line tools, Python 3 and rust-lld (set LLD to its
-absolute path if needed). The script ad hoc signs a temporary host executable
+absolute path if needed). By default the script ad hoc signs a temporary C host executable
 with the hypervisor entitlement. Only generated directories are shared. The
 guest is a static Linux arm64 ELF built locally with clang and rust-lld.
 
@@ -30,6 +53,47 @@ OverlayFS and control OK, vsock 1024 only
 
 The directory descriptor checks are diagnostic. A `False` result means the
 Linux path-based handoff needs a Darwin alternative.
+
+## Run the Rust helper on Apple Silicon
+
+From the repository root inside `nix develop`, build and sign a separate
+copy of the CLI. Repeat after changing the helper.
+
+```sh
+just macos-helper
+export CAPOS_VM_HELPER="$PWD/target/capos-vm-helper"
+./probes/macos/from-cache.sh
+```
+
+With this variable set, the probe invokes the Rust helper directly with
+a generated `ws0` fixture. The small Linux test executable occupies
+`/bin/sh` in the disposable root. It ignores the init argument. Unset
+`CAPOS_VM_HELPER` to repeat the standalone C test.
+
+## Full VM tests (experimental)
+
+Inside `nix develop` on Apple Silicon, run
+
+```sh
+just macos-vm-test
+```
+
+This builds and signs the helper, builds `target/guest-rootfs` and runs
+the VM integration suite serially. It also runs the CLI outside the
+checkout with a relative workspace path containing spaces. Darwin build tools assemble the Linux
+closure using cached aarch64-linux packages. A Linux builder is needed
+only if a Linux dependency cannot be substituted. The helper resolves the
+Nix result link before passing the root directory to libkrun.
+
+For a single test after building, use the same configuration as the CLI.
+
+```sh
+target/with-vm cargo test -p capos --test vm a_command_runs -- --nocapture
+```
+
+To force temporary bottle extraction even if Homebrew libraries are
+installed, prefix a command with `./probes/macos/from-cache.sh` after
+building the helper and rootfs with `just macos-vm`.
 
 ## Observations on macOS 26.7.2 arm64
 
@@ -46,9 +110,9 @@ Linux path-based handoff needs a Darwin alternative.
   Logs included a timesync bind error without vsock and a deferred proxy
   removal warning with vsock. Neither prevented completion.
 - Neither /proc/self/fd nor /dev/fd resolved the child of an open directory.
-  For the first Darwin backend, stage a private input copy from the granted
-  directory handle. Do not reopen the original host pathname.
+  The Darwin executor stages a private copy from the granted directory
+  handle before invoking the helper.
 
-This test does not boot the Nix rootfs or exercise guest/init.sh, tar export,
-HTTP proxying or complete network isolation. Next build the aarch64-linux
-closure on Linux and repeat with the actual init and a signed helper.
+The separate full VM suite ran all 22 tests with the Nix rootfs and
+`guest/init.sh`, including tar export, reviewed changes, HTTP proxying
+and credential injection. These tests cover specific isolation cases.

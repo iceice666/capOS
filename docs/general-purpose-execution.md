@@ -109,9 +109,11 @@ profile 綁定專案實體目錄身分、核准的設定內容、使用者 polic
 | vsock | 停用隱含裝置時，連接埠 1024 和 1025 都無法連線。明確映射 1024 後可與本機 Unix socket 雙向通訊，1025 仍無法連線 |
 | 目錄描述符 | 透過 `/proc/self/fd` 和 `/dev/fd` 都無法解析已開啟目錄下的檔案，現有 Linux helper 的分享方式無法直接沿用 |
 
-建議第一階段同步開發 Darwin 後端。從已授權的目錄 handle 建立私有副本供 VM 唯讀掛載，避免依原路徑重新開啟。以 Linux builder 建置 `aarch64-linux` closure，再用具備 `com.apple.security.hypervisor` entitlement 的 Rust helper 跑 [guest/init.sh](../guest/init.sh)，驗證 tar 匯出、審閱回寫、HTTP 代理和憑證注入。
+Apple Silicon 上的 `--vm` 已接入實驗性 Darwin 後端。Host 從授權的目錄描述符逐層建立私有副本，保留符號連結本身，並拒絕特殊檔案。每個工作區最多複製 2 GiB、100,000 個項目和 128 層目錄（含根目錄）。複製期間的來源變動可能影響結果，副本不保證對應同一時間點。簽署後的 Rust helper 只將副本以唯讀方式分享給 VM，寫入仍走 OverlayFS 和原有的匯出審閱流程。
 
-探測期間出現時間同步 socket 綁定錯誤及延後移除代理的警告，兩次測試仍完成。測試只涵蓋兩個 vsock 連接埠，尚未驗證完整網路隔離。正式 VM 後端仍只支援 Linux。
+Rust helper 已用精簡 guest 重跑上表的掛載和 vsock 測試，步驟見[探測說明](../probes/macos/README.md)。停用 vsock 時出現時間同步 socket 綁定錯誤，測試仍完成。測試只涵蓋兩個連接埠，尚未驗證完整網路隔離。
+
+在 Apple Silicon 上執行 `nix develop -c just macos`，即可用 Nix 快取中的 Linux arm64 套件組裝完整 rootfs，接著直接使用 `target/capos run`。建置時優先使用已安裝的 Homebrew libkrun@1 和 libkrunfw@5，找不到時從指定版本的快取解壓縮到 `target/`。執行 `just macos-vm-test` 可驗證相同的執行環境。此路徑已透過 [guest/init.sh](../guest/init.sh) 跑完 22 項 [VM 整合測試](../crates/host/tests/vm.rs)，涵蓋 tar 匯出、審閱回寫、HTTP 代理和憑證注入。
 
 ### 如何判斷值得繼續
 

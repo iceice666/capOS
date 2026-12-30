@@ -22,7 +22,29 @@ pub const CONTROL_TAG: &str = "capos-ctl";
 /// The vsock port `guest/init.sh` forwards the proxy port to.
 const PROXY_VSOCK_PORT: u32 = 1024;
 
-/// One workspace to share with the VM: an inherited directory descriptor.
+// Darwin receives only a generated tag. The original directory stays in the host.
+#[cfg(target_os = "macos")]
+pub struct HelperMount {
+    tag: String,
+}
+
+#[cfg(target_os = "macos")]
+impl HelperMount {
+    pub fn parse(text: &str) -> Result<Self> {
+        if !text
+            .strip_prefix("ws")
+            .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+        {
+            bail!("invalid staged workspace tag");
+        }
+        Ok(Self {
+            tag: text.to_owned(),
+        })
+    }
+}
+
+/// An inherited directory descriptor.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelperMount {
     pub tag: String,
@@ -30,6 +52,7 @@ pub struct HelperMount {
     pub read_only: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl HelperMount {
     /// Parses `tag:fd:ro` or `tag:fd:rw`.
     pub fn parse(text: &str) -> Result<Self> {
@@ -68,6 +91,15 @@ pub fn enter(
     mounts: &[HelperMount],
     proxy_socket: Option<&Path>,
 ) -> Result<()> {
+    // On Darwin, libkrun 1.19 can hang activating virtiofs when given
+    // the result symlink from nix build instead of the store directory.
+    #[cfg(target_os = "macos")]
+    let rootfs = rootfs
+        .canonicalize()
+        .context("cannot resolve guest rootfs")?;
+    #[cfg(target_os = "macos")]
+    let rootfs = rootfs.as_path();
+
     let check = |what: &str, code: i32| {
         if code < 0 {
             Err(anyhow!("libkrun: {what} failed with {code}"))
@@ -141,11 +173,16 @@ pub fn enter(
         share(ROOT_TAG, rootfs, true)?;
         share(CONTROL_TAG, control, false)?;
         for mount in mounts {
-            // The descriptor was opened by the handler and inherited. Going
-            // through it reaches the directory the handler holds, whatever
-            // has happened to its path since.
-            let through_fd = format!("/proc/self/fd/{}/.", mount.fd);
-            share(&mount.tag, Path::new(&through_fd), mount.read_only)?;
+            #[cfg(target_os = "macos")]
+            share(&mount.tag, &control.with_file_name(&mount.tag), true)?;
+            #[cfg(target_os = "linux")]
+            {
+                // The descriptor was opened by the handler and inherited. Going
+                // through it reaches the directory the handler holds, whatever
+                // has happened to its path since.
+                let through_fd = format!("/proc/self/fd/{}/.", mount.fd);
+                share(&mount.tag, Path::new(&through_fd), mount.read_only)?;
+            }
         }
 
         let root_dir = text("/")?;

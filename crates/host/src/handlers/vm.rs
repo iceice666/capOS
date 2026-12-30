@@ -16,8 +16,13 @@
 //! takes over the process that starts it.
 
 use std::fs::File;
-use std::io::{self, Read};
+#[cfg(target_os = "linux")]
+use std::io;
+use std::io::Read;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -32,7 +37,11 @@ use super::proxy::Proxy;
 use super::{
     Destination, Error, ExecResult, Executor, Handler, HandlerSet, Mount, Outcome, Workspace,
 };
+#[cfg(target_os = "linux")]
 use crate::vm_helper::HelperMount;
+
+#[cfg(target_os = "macos")]
+mod stage;
 
 /// Most bytes of stdout or of stderr returned to the caller.
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
@@ -52,12 +61,16 @@ pub struct VmConfig {
 }
 
 impl VmConfig {
-    /// Reads `CAPOS_LIBKRUN` and `CAPOS_ROOTFS`, which the Nix dev shell sets.
+    /// Reads `CAPOS_LIBKRUN` and `CAPOS_ROOTFS`, set by the Linux Nix shell.
     pub fn from_env(helper: PathBuf) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        let helper = std::env::var_os("CAPOS_VM_HELPER")
+            .map(PathBuf::from)
+            .unwrap_or(helper);
         let variable = |name: &str| {
             std::env::var_os(name)
                 .map(PathBuf::from)
-                .ok_or_else(|| format!("{name} is not set (run inside `nix develop`)"))
+                .ok_or_else(|| format!("{name} is not set"))
         };
         Ok(Self {
             helper,
@@ -123,13 +136,17 @@ impl Executor for VmExecutor {
 
         // `control` is shared with the guest. The helper's own log is kept
         // beside it, where the guest cannot reach it.
-        let scratch = tempfile::tempdir().map_err(|e| failed("no scratch directory", &e))?;
+        let scratch = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(|e| failed("no scratch directory", &e))?;
         let control = scratch.path().join("control");
         std::fs::create_dir(&control).map_err(|e| failed("no control directory", &e))?;
         std::fs::create_dir(control.join("changes"))
             .map_err(|e| failed("no directory for changes", &e))?;
 
         let mut table = String::new();
+        #[cfg(target_os = "linux")]
         let mut shared = Vec::with_capacity(mounts.len());
         for (index, (name, _, mount)) in mounts.iter().enumerate() {
             let tag = format!("ws{index}");
@@ -137,6 +154,10 @@ impl Executor for VmExecutor {
             // directory itself is shared read-only in both cases.
             let mode = if mount.read_only { "ro" } else { "rw" };
             table.push_str(&format!("{tag} {name} {mode}\n"));
+            #[cfg(target_os = "macos")]
+            stage::copy(&mount.dir, &scratch.path().join(&tag))
+                .map_err(|e| failed(&format!("cannot stage {name}"), &e))?;
+            #[cfg(target_os = "linux")]
             shared.push(HelperMount {
                 tag,
                 fd: mount.dir.as_raw_fd(),
@@ -180,17 +201,24 @@ impl Executor for VmExecutor {
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(log_again);
+        #[cfg(target_os = "macos")]
+        for index in 0..mounts.len() {
+            command.arg("--mount").arg(format!("ws{index}"));
+        }
+        #[cfg(target_os = "linux")]
         for mount in &shared {
             command.arg("--mount").arg(mount.format());
         }
         if let Some(proxy) = &proxy {
             command.arg("--proxy-socket").arg(proxy.socket());
         }
+        #[cfg(target_os = "linux")]
         let inherited: Vec<i32> = shared.iter().map(|mount| mount.fd).collect();
         // SAFETY: the closure runs in the child between fork and exec and
         // calls only fcntl, which is async-signal-safe. It clears
         // close-on-exec on the workspace descriptors so that the helper
         // inherits exactly those and no other descriptor of this process.
+        #[cfg(target_os = "linux")]
         unsafe {
             command.pre_exec(move || {
                 for fd in &inherited {

@@ -38,7 +38,7 @@ enum Command {
     /// Lists the capabilities a capos-script will ask for.
     Predict { script: PathBuf },
     /// Becomes a microVM. Started by the microVM executor, not by people.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     #[command(hide = true)]
     VmHelper {
         #[arg(long)]
@@ -51,7 +51,7 @@ enum Command {
         cpus: u8,
         #[arg(long)]
         ram_mib: u32,
-        /// tag:fd:ro or tag:fd:rw
+        /// Linux takes tag:fd:ro|rw. macOS takes a staged workspace tag.
         #[arg(long = "mount")]
         mounts: Vec<String>,
         #[arg(long)]
@@ -117,7 +117,7 @@ fn main() -> ExitCode {
 
 fn real_main() -> Result<ExitCode> {
     let cli = Cli::parse();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     if let Command::VmHelper {
         libkrun,
         rootfs,
@@ -168,7 +168,7 @@ fn real_main() -> Result<ExitCode> {
             print_needs(&needs, None);
             Ok(ExitCode::SUCCESS)
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::VmHelper { .. } => unreachable!("handled above"),
         Command::Run {
             component,
@@ -387,7 +387,7 @@ fn build_handlers(
     Ok(handlers)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn vm_executor() -> Result<Arc<dyn capos::handlers::Executor>> {
     use capos::handlers::vm::{VmConfig, VmExecutor};
     let helper = std::env::current_exe().context("cannot find this program's own path")?;
@@ -395,9 +395,9 @@ fn vm_executor() -> Result<Arc<dyn capos::handlers::Executor>> {
     Ok(Arc::new(VmExecutor::new(config)))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
 fn vm_executor() -> Result<Arc<dyn capos::handlers::Executor>> {
-    bail!("--vm: the microVM executor is only built for Linux so far")
+    bail!("--vm: the microVM executor is available on Linux and Apple Silicon macOS")
 }
 
 /// Reads `NAME=SCHEME@SOURCE`. The secret comes from the environment or

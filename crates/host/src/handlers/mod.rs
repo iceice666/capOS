@@ -25,7 +25,7 @@ pub mod net;
 pub mod proxy;
 pub mod review;
 pub mod sensitive;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod vm;
 
 use std::fmt;

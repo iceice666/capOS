@@ -4,11 +4,21 @@ set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d /private/tmp/capos-bottles.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-cache=$(brew --cache)
-cd "$tmp"
-for package in libkrun@1--1.19.8 libkrunfw@5--5.6.5 molten-vk--1.4.2 libepoxy--1.5.10; do
-    tar -xf "$cache/$package"
-done
-export KRUN="$tmp/libkrun@1/1.19.8"
-export PROBE_LIBS="$KRUN/lib:$tmp/libkrunfw@5/5.6.5/lib:$tmp/molten-vk/1.4.2/lib:$tmp/libepoxy/1.5.10/lib"
-"$src/run.sh"
+source "$src/runtime.sh"
+extract_bottles "$tmp"
+export KRUN
+export PROBE_LIBS="$KRUN/lib:$firmware:$molten:$epoxy"
+if (( $# == 0 )); then
+    "$src/run.sh"
+else
+    helper=${CAPOS_VM_HELPER:-"$src/../../target/capos-vm-helper"}
+    export CAPOS_ROOTFS="${CAPOS_ROOTFS:-$src/../../target/guest-rootfs}"
+    if [[ ! -x "$helper" || ! -f "$CAPOS_ROOTFS/capos-init" ]]; then
+        echo "Build the helper and rootfs with just macos-vm first" >&2
+        exit 1
+    fi
+    write_helper "$tmp/helper" "$PROBE_LIBS" "$helper"
+    export CAPOS_VM_HELPER="$tmp/helper"
+    export CAPOS_LIBKRUN="$KRUN/lib/libkrun.dylib"
+    "$@"
+fi

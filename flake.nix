@@ -39,22 +39,26 @@
       guestRootfs =
         pkgs:
         let
+          # Assemble the tree with native build tools. On Apple Silicon the
+          # guest binaries come from the aarch64-linux binary cache.
+          guest =
+            if pkgs.stdenv.hostPlatform.isDarwin then import nixpkgs { system = "aarch64-linux"; } else pkgs;
           env = pkgs.buildEnv {
             name = "capos-guest-env";
             paths = [
-              pkgs.bash
-              pkgs.coreutils
-              pkgs.gitMinimal
-              pkgs.gnugrep
-              pkgs.gnused
-              pkgs.findutils
+              guest.bash
+              guest.coreutils
+              guest.gitMinimal
+              guest.gnugrep
+              guest.gnused
+              guest.findutils
               # Packs the changes of a workspace, with the marks overlayfs
               # leaves for removed files.
-              pkgs.gnutar
-              pkgs.curl
+              guest.gnutar
+              guest.curl
               # Carries the guest's proxy connections over vsock.
-              pkgs.socat
-              pkgs.busybox
+              guest.socat
+              guest.busybox
             ];
             pathsToLink = [ "/bin" ];
             ignoreCollisions = true;
@@ -74,9 +78,11 @@
     {
       packages = forEachSystem (
         pkgs:
-        pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          guest-rootfs = guestRootfs pkgs;
-        }
+        pkgs.lib.optionalAttrs
+          (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.system == "aarch64-darwin")
+          {
+            guest-rootfs = guestRootfs pkgs;
+          }
       );
 
       devShells = forEachSystem (

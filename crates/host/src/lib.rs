@@ -8,5 +8,5 @@
 pub mod handlers;
 pub mod manifest;
 pub mod runtime;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod vm_helper;

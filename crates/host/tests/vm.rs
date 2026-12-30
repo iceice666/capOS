@@ -1,9 +1,9 @@
 //! Tests of the microVM executor. They boot real VMs.
 //!
-//! They need KVM, libkrun and the guest root file system, which `nix develop`
-//! provides through `CAPOS_LIBKRUN` and `CAPOS_ROOTFS`. Without those the
+//! Set `CAPOS_LIBKRUN` and `CAPOS_ROOTFS`. Linux also needs KVM and
+//! Apple Silicon needs a signed helper. Without the variables the
 //! tests print that they are skipped and pass.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 
 mod common;
 
@@ -22,17 +22,19 @@ use common::Upstream;
 
 fn executor_with_timeout(timeout: Duration) -> Option<VmExecutor> {
     let helper = PathBuf::from(env!("CARGO_BIN_EXE_capos"));
+    #[cfg(target_os = "linux")]
     let usable_kvm = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/kvm")
         .is_ok();
     match VmConfig::from_env(helper) {
-        Ok(config) if usable_kvm => Some(VmExecutor::new(VmConfig { timeout, ..config })),
-        Ok(_) => {
+        #[cfg(target_os = "linux")]
+        Ok(_) if !usable_kvm => {
             eprintln!("skipped: /dev/kvm cannot be opened");
             None
         }
+        Ok(config) => Some(VmExecutor::new(VmConfig { timeout, ..config })),
         Err(why) => {
             eprintln!("skipped: {why}");
             None

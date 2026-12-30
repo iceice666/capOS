@@ -8,8 +8,8 @@ src=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d /private/tmp/capos-mac.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
-mkdir -p root/{dev,proc,sys,tmp,work,ctl,merged,run,etc} input control
-printf A > input/file
+mkdir -p root/{dev,proc,sys,tmp,work,ctl,merged,run,etc} ws0 control
+printf A > ws0/file
 : "${KRUN:=$(brew --prefix libkrun@1)}"
 linker=lib/rustlib/aarch64-apple-darwin/bin/rust-lld
 lld="${LLD:-$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/$linker}"
@@ -25,6 +25,12 @@ if [[ -z ${PROBE_LIBS:-} ]]; then
 fi
 clang -Wall -Werror --target=aarch64-linux-gnu -O2 -ffreestanding -c "$src/guest.c" -o guest.o
 "$lld" -flavor gnu -static -o root/probe guest.o
-clang -Wall -Werror -I"$KRUN/include" "$src/host.c" -framework Hypervisor -L"$KRUN/lib" -lkrun -o host
-codesign -s - --entitlements "$src/hv.plist" host
+if [[ -n ${CAPOS_VM_HELPER:-} ]]; then
+    mkdir root/bin
+    mv root/probe root/bin/sh
+    export PROBE_KRUN="$KRUN/lib/libkrun.dylib"
+else
+    clang -Wall -Werror -I"$KRUN/include" "$src/host.c" -framework Hypervisor -L"$KRUN/lib" -lkrun -o host
+    codesign -s - --entitlements "$src/hv.plist" host
+fi
 python3 "$src/check.py"
