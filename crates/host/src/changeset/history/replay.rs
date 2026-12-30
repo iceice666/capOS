@@ -1,7 +1,8 @@
 //! Host-side replay. Only plumbing commands run here, on the host's own
-//! objects and a private copy of its index. No guest Git data structures are
-//! imported. The only bytes accepted from the review are blobs and messages.
-use std::collections::BTreeMap;
+//! objects. Preview reads the host index, while apply works on a locked copy.
+//! No guest Git data structures are imported.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
+use capos::handlers::review;
 use serde::{Deserialize, Serialize};
 
 use super::{Blob, Commit, History};
@@ -22,6 +24,8 @@ pub(crate) struct Base {
     device: u64,
     inode: u64,
 }
+
+const INDEX_LIMIT: u64 = 128 * 1024 * 1024;
 
 // Git runs at / with an explicit Git directory. Omit the working tree, host
 // configuration, hooks, replacement objects, credentials and network.
@@ -227,63 +231,35 @@ impl Git {
         oid(feed(cmd, commit.message.as_bytes())?)
     }
 
-    fn verify_index(&self, history: &History) -> Result<()> {
-        ensure!(
-            self.read(&["write-tree"])? == self.read(&["rev-parse", "--verify", "HEAD^{tree}"])?,
-            "staged changes prevent replaying commits"
-        );
-        let entries = self
-            .command(&["ls-files", "-v", "--stage", "--sparse", "-z"])?
-            .output()?;
-        ensure!(entries.status.success(), "cannot inspect Git index");
-        let mut index = BTreeMap::new();
-        for line in entries.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-            let tab = line
-                .iter()
-                .position(|b| *b == b'\t')
-                .context("bad Git index")?;
-            let header = std::str::from_utf8(&line[..tab])?;
+    fn verify_index(&self, history: &History, index: &Path) -> Result<()> {
+        // Unlike write-tree, both commands can run under the read-only policy
+        // for diff. Apply repeats them against its own locked copy.
+        let inspect = |args: &[&str]| -> Result<Vec<u8>> {
+            let output = self
+                .command(args)?
+                .env("GIT_INDEX_FILE", index)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .output()?;
             ensure!(
-                header.starts_with("H ") && header.ends_with(" 0"),
-                "unsupported Git index flags"
+                output.status.success(),
+                "cannot inspect Git index ({})",
+                args[0]
             );
-            index.insert(&line[tab + 1..], header);
-        }
-        // A sandbox baseline may include uncommitted host edits. Check only
-        // the first occurrence per path against the clean, locked index.
-        let mut checked = std::collections::BTreeSet::new();
-        for edit in history.commits.iter().flat_map(|c| &c.edits) {
-            if checked.insert(&edit.path) {
-                let expected = match &edit.before {
-                    Some(old) => Some(format!("H {} {} 0", mode(old), self.blob(old, false)?)),
-                    None => {
-                        // --index-info can silently drop a conflicting file or
-                        // an entire tracked subtree when adding a new path.
-                        // The filtered worktree may omit those index entries.
-                        let prefix = format!("{}/", edit.path);
-                        let lower = std::ops::Bound::Included(prefix.as_bytes());
-                        let mut descendants =
-                            index.range::<[u8], _>((lower, std::ops::Bound::Unbounded));
-                        ensure!(
-                            descendants
-                                .next()
-                                .is_none_or(|(p, _)| !p.starts_with(prefix.as_bytes()))
-                                && edit
-                                    .path
-                                    .match_indices('/')
-                                    .all(|(n, _)| !index.contains_key(&edit.path.as_bytes()[..n])),
-                            "new commit path overlaps a tracked file or directory"
-                        );
-                        None
-                    }
-                };
-                ensure!(
-                    index.get(edit.path.as_bytes()).copied() == expected.as_deref(),
-                    "a committed path overlaps a host edit or filtered file"
-                );
-            }
-        }
-        Ok(())
+            Ok(output.stdout)
+        };
+        let staged = inspect(&[
+            "diff-index",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "HEAD",
+            "--",
+        ])?;
+        let entries = inspect(&["ls-files", "-v", "--stage", "--sparse", "-z"])?;
+        check_paths(&history.commits, &entries, &staged, |blob| {
+            self.blob(blob, false)
+        })
     }
 
     // Prepare acquires the HEAD and branch locks and checks the old OID.
@@ -346,6 +322,91 @@ impl Git {
     }
 }
 
+fn check_paths(
+    commits: &[Commit],
+    entries: &[u8],
+    staged: &[u8],
+    hash: impl Fn(&Blob) -> Result<String>,
+) -> Result<()> {
+    let mut conflicts = BTreeMap::new();
+    for path in staged.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+        conflicts.insert(path, "staged host change (replay requires a clean index)");
+    }
+    let mut index = BTreeMap::new();
+    for line in entries.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let tab = line
+            .iter()
+            .position(|b| *b == b'\t')
+            .context("bad Git index")?;
+        let header = std::str::from_utf8(&line[..tab])?;
+        let path = &line[tab + 1..];
+        if !header.starts_with("H ") || !header.ends_with(" 0") {
+            conflicts.insert(path, "unsupported Git index flags or unmerged entry");
+        }
+        index.insert(path, header);
+    }
+
+    // Only the first input per path comes from the session snapshot. Later
+    // inputs were checked against the preceding commit by History::validate.
+    let mut checked = BTreeSet::new();
+    for edit in commits.iter().flat_map(|c| &c.edits) {
+        let path = edit.path.as_bytes();
+        if !checked.insert(path) || conflicts.contains_key(path) {
+            continue;
+        }
+        let reason = match (&edit.before, index.get(path).copied()) {
+            (Some(_), None) => "untracked host file in the session snapshot",
+            (Some(old), Some(header)) => {
+                let expected = format!("H {} {} 0", mode(old), hash(old)?);
+                if header == expected {
+                    continue;
+                }
+                if header.split_ascii_whitespace().nth(1) == Some(mode(old)) {
+                    "tracked host file has uncommitted content changes"
+                } else {
+                    "tracked host file differs in mode or type from the session snapshot"
+                }
+            }
+            (None, Some(_)) => {
+                "tracked host file was deleted or filtered from the session snapshot"
+            }
+            (None, None) => {
+                // --index-info can silently drop a tracked file or a whole
+                // subtree when a new path replaces it.
+                let prefix = format!("{}/", edit.path);
+                if index
+                    .range::<&[u8], _>(prefix.as_bytes()..)
+                    .next()
+                    .is_some_and(|(p, _)| p.starts_with(prefix.as_bytes()))
+                {
+                    "new file would replace a tracked host directory"
+                } else if edit
+                    .path
+                    .match_indices('/')
+                    .any(|(n, _)| index.contains_key(&path[..n]))
+                {
+                    "new path is underneath a tracked host file"
+                } else {
+                    continue;
+                }
+            }
+        };
+        conflicts.insert(path, reason);
+    }
+    if !conflicts.is_empty() {
+        let mut report = String::from("Git commit replay blocked by conflicts:");
+        for (path, reason) in conflicts {
+            write!(
+                report,
+                "\n  {}: {reason}",
+                review::shown_name(&String::from_utf8_lossy(path))
+            )?;
+        }
+        anyhow::bail!(report);
+    }
+    Ok(())
+}
+
 fn oid(output: String) -> Result<String> {
     let id = output.trim_end_matches('\n');
     ensure!(
@@ -389,18 +450,31 @@ pub(crate) fn base(project: &Path, bundle: &Path) -> Result<Base> {
     Git::open(project, bundle)?.base()
 }
 
-pub(super) fn apply(
-    project: &Path,
-    bundle: &Path,
-    history: &History,
-    write_files: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let mut git = Git::open(project, bundle)?;
+fn open_for_replay(project: &Path, bundle: &Path, history: &History) -> Result<Git> {
+    let git = Git::open(project, bundle)?;
     ensure!(
         git.base()? == history.base,
         "Git branch or HEAD changed since staging"
     );
-    git.policy.push_str(PUBLISH);
+    Ok(git)
+}
+
+pub(super) fn preflight(project: &Path, bundle: &Path, history: &History) -> Result<()> {
+    let git = open_for_replay(project, bundle, history)?;
+    let index = git.repo.join("index");
+    regular(&index, INDEX_LIMIT).context("cannot read Git index")?;
+    git.verify_index(history, &index)
+}
+
+pub(super) fn apply(
+    project: &Path,
+    bundle: &Path,
+    history: &History,
+    recovery: &str,
+    write_files: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let blocked = |err: anyhow::Error| anyhow::anyhow!("{err}\n{recovery}");
+    let mut git = open_for_replay(project, bundle, history).map_err(blocked)?;
     let lock = git.repo.join("index.lock");
     let mut temp = OpenOptions::new()
         .write(true)
@@ -410,15 +484,20 @@ pub(super) fn apply(
         .context("cannot lock Git index")?;
     // Keep the real index untouched until every edit has been approved.
     let result = (|| -> Result<()> {
-        let mut original = regular(&git.repo.join("index"), 128 * 1024 * 1024)?;
+        let mut original = regular(&git.repo.join("index"), INDEX_LIMIT)?;
         io::copy(&mut original, &mut temp)?;
         drop(temp);
-        git.verify_index(history)?;
+        git.verify_index(history, &lock).map_err(blocked)?;
+        git.policy.push_str(PUBLISH);
+        ensure!(
+            git.read(&["write-tree"])? == git.read(&["rev-parse", "--verify", "HEAD^{tree}"])?,
+            "staged changes prevent replaying commits"
+        );
         let mut tip = history.base.head.clone();
         for commit in &history.commits {
             tip = git.replay(&tip, commit)?;
         }
-        regular(&lock, 128 * 1024 * 1024)?.sync_all()?;
+        regular(&lock, INDEX_LIMIT)?.sync_all()?;
         git.publish(&history.base, &tip, write_files)?;
         fs::rename(&lock, git.repo.join("index"))
             .context("Git history updated but could not install the new index")?;
@@ -428,4 +507,102 @@ pub(super) fn apply(
         let _ = fs::remove_file(lock);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::changeset::history::Edit;
+
+    fn commit(edits: &[(&str, Option<&str>)]) -> Commit {
+        Commit {
+            author: "Tester".into(),
+            email: "test@example.invalid".into(),
+            date: "1609459200 +0000".into(),
+            message: "revision".into(),
+            edits: edits
+                .iter()
+                .map(|&(path, before)| Edit {
+                    path: path.into(),
+                    before: before.map(|id| Blob {
+                        executable: false,
+                        data: id.into(),
+                    }),
+                    after: Some(Blob {
+                        executable: false,
+                        data: b"updated".to_vec(),
+                    }),
+                })
+                .collect(),
+        }
+    }
+
+    fn hash(blob: &Blob) -> Result<String> {
+        Ok(String::from_utf8(blob.data.clone())?)
+    }
+
+    #[test]
+    fn checks_only_the_first_version_of_each_path() {
+        let commits = [
+            commit(&[("file", Some("original")), ("dir/new", None)]),
+            commit(&[("file", Some("updated")), ("dir/new", Some("updated"))]),
+        ];
+        let entries = b"H 100644 original 0\tfile\0H 100644 other 0\tdir/newer\0";
+        check_paths(&commits, entries, b"", hash).unwrap();
+    }
+
+    #[test]
+    fn reports_every_overlap_once_in_path_order_without_file_contents() {
+        let commits = [
+            commit(&[
+                ("untracked file", Some("private")),
+                ("edit", Some("private")),
+                ("clean", Some("same")),
+            ]),
+            commit(&[("edit", Some("updated")), ("mode", Some("same"))]),
+        ];
+        let entries = b"H 100644 same 0\tclean\0H 100644 original 0\tedit\0H 100755 same 0\tmode\0";
+        let err = check_paths(&commits, entries, b"staged\0", hash).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Git commit replay blocked by conflicts:
+  edit: tracked host file has uncommitted content changes
+  mode: tracked host file differs in mode or type from the session snapshot
+  staged: staged host change (replay requires a clean index)
+  untracked file: untracked host file in the session snapshot"
+        );
+    }
+
+    #[test]
+    fn additions_cannot_replace_filtered_files_or_tracked_subtrees() {
+        let commits = [commit(&[
+            ("exact", None),
+            ("file/sub/new", None),
+            ("dir", None),
+        ])];
+        let entries = b"H 100644 a 0\texact\0H 100644 b 0\tfile\0H 100644 c 0\tdir/hidden\xff\0";
+        let err = check_paths(&commits, entries, b"", hash)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exact: tracked host file was deleted or filtered"));
+        assert!(err.contains("file/sub/new: new path is underneath a tracked host file"));
+        assert!(err.contains("dir: new file would replace a tracked host directory"));
+        assert!(!err.contains("hidden"));
+    }
+
+    #[test]
+    fn unsupported_index_flags_still_block_replay_and_host_names_are_sanitized() {
+        let err = check_paths(
+            &[],
+            b"h 100644 a 0\tbad\nname\0",
+            b"file\x1b[2J\xff\0",
+            hash,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("bad�name: unsupported Git index flags"));
+        assert!(err.contains("file�[2J�: staged host change"));
+        assert_eq!(err.lines().count(), 3);
+        assert!(check_paths(&[], b"invalid\0", b"", hash).is_err());
+    }
 }

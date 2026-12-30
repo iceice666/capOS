@@ -279,7 +279,24 @@ impl History {
     }
 }
 
+fn recovery(id: &str, has_files: bool) -> String {
+    let mut help = String::from(
+        "Check `git status` and `git diff --cached` on the host.\n\
+         If only staging blocks replay, save staged work before unstaging. Keep HEAD and the working tree unchanged.\n\
+         If the snapshot already included conflicting edits, save your work and start a new session from a clean tree.",
+    );
+    if has_files {
+        help.push_str(&format!(
+            "\nTo review final file changes only, run `capos apply {id} --files-only`. Completing it discards the saved commits."
+        ));
+    } else {
+        help.push_str("\nThere are no net file changes to apply separately.");
+    }
+    help
+}
+
 pub(super) fn review_series(
+    id: &str,
     config: &Path,
     record: &Record,
     snapshot: &Snapshot,
@@ -305,7 +322,11 @@ pub(super) fn review_series(
     );
     history.validate(snapshot)?;
     let text = history.preview(snapshot, changes)?;
+    let recovery = recovery(id, !changes.is_empty());
     if matches!(action, Action::Diff) {
+        if let Err(err) = replay::preflight(&record.target, &tools.bundle, &history) {
+            println!("Warning: {}\n{recovery}\n", review::shown(&err.to_string()));
+        }
         println!("{}", review::shown(&text));
         return Ok(());
     }
@@ -316,10 +337,14 @@ pub(super) fn review_series(
     let pending = Pending {
         capability: snapshot.describe(),
         operation: "apply",
-        detail: format!(
-            "{} commits and final file changes (use --files-only to skip commits)",
-            record.commits
-        ),
+        detail: if changes.is_empty() {
+            format!("{} commits with no net file changes", record.commits)
+        } else {
+            format!(
+                "{} commits and final file changes (use --files-only to skip commits)",
+                record.commits
+            )
+        },
         review: text,
         parts: Vec::new(),
         attention: Vec::new(),
@@ -329,7 +354,7 @@ pub(super) fn review_series(
         "not approved on the terminal"
     );
     record.grant(config)?;
-    replay::apply(&record.target, &tools.bundle, &history, || {
+    replay::apply(&record.target, &tools.bundle, &history, &recovery, || {
         record.grant(config)?;
         let refused = snapshot.export(changes)?;
         ensure!(
@@ -341,4 +366,17 @@ pub(super) fn review_series(
     })?;
     eprintln!("capos: applied {} Git commit(s)", record.commits);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_offers_files_only_for_net_changes_and_names_the_reviewed_set() {
+        let help = recovery("saved-id", true);
+        assert!(help.contains("capos apply saved-id --files-only"));
+        assert!(help.contains("discards the saved commits"));
+        assert!(!recovery("saved-id", false).contains("--files-only"));
+    }
 }

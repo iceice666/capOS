@@ -420,6 +420,7 @@ git commit -qm 'second revision' -- notes
 echo unfinished > notes
 "#,
     );
+    assert!(!diff.contains("Warning:"), "{diff}");
     for detail in [
         "Sandbox Author",
         "first revision",
@@ -513,7 +514,9 @@ fn history_refuses_moved_head_without_consuming_the_export() {
         fs::read_to_string(f.root.join("notes")).unwrap(),
         "original\n"
     );
-    assert_eq!(f.ok(&["diff", "latest"]), diff);
+    let warning = f.ok(&["diff", "latest"]);
+    assert!(warning.contains("Git branch or HEAD changed"), "{warning}");
+    assert!(warning.ends_with(&diff), "{warning}");
     terminal(
         f.cli().args(["apply", "latest", "--files-only"]),
         "allow?",
@@ -530,23 +533,45 @@ fn history_refuses_moved_head_without_consuming_the_export() {
 
 #[test]
 #[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
-fn history_does_not_commit_existing_host_edits() {
+fn history_reports_all_overlaps_in_diff_and_apply_without_changing_the_host() {
     let f = Fixture::new();
     let diff = f.export_history(
-        "echo updated >> unrelated\ngit commit -qm 'also edited locally' -- unrelated",
+        r#"
+echo updated >> unrelated
+echo updated >> untracked
+git commit -qm 'also edited locally' -- unrelated untracked
+echo again >> unrelated
+git commit -qm 'repeat edit' -- unrelated
+"#,
     );
-    assert!(diff.contains("also edited locally"));
+    let index = f.root.join(".git/index");
+    let original = fs::read(&index).unwrap();
+    assert_eq!(f.ok(&["diff", "latest"]), diff);
+    assert_eq!(fs::read(&index).unwrap(), original);
+    assert!(!f.root.join(".git/index.lock").exists());
     let log = terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 2);
-    assert!(log.contains("overlaps a host edit"), "{log}");
+    for report in [&diff, &log] {
+        for expected in [
+            "unrelated: tracked host file has uncommitted content changes",
+            "untracked: untracked host file",
+            "git status",
+            " --files-only`",
+            "discards the saved commits",
+        ] {
+            assert_eq!(report.matches(expected).count(), 1, "{report}");
+        }
+        assert!(report.contains("also edited locally"), "{report}");
+    }
+    assert_eq!(fs::read(index).unwrap(), original);
+    assert!(!f.root.join(".git/index.lock").exists());
     assert_eq!(f.git(&["rev-list", "--count", "HEAD"]), "1");
-    assert_eq!(
-        fs::read_to_string(f.root.join("unrelated")).unwrap(),
-        "local edit\n"
-    );
-    assert_eq!(
-        fs::read_to_string(f.root.join("notes")).unwrap(),
-        "original\n"
-    );
+    for (path, content) in [
+        ("notes", "original\n"),
+        ("unrelated", "local edit\n"),
+        ("untracked", "local addition\n"),
+    ] {
+        assert_eq!(fs::read_to_string(f.root.join(path)).unwrap(), content);
+    }
     assert_eq!(f.ok(&["diff", "latest"]), diff);
 }
 
@@ -559,8 +584,20 @@ fn history_refuses_a_staged_host_edit_and_leaves_the_index_intact() {
     let head = f.git(&["rev-parse", "HEAD"]);
     let index = f.root.join(".git/index");
     let staged = fs::read(&index).unwrap();
+    // A preview must neither use nor replace another process's index lock.
+    let lock = f.root.join(".git/index.lock");
+    fs::write(&lock, "busy").unwrap();
+    let warning = f.ok(&["diff", "latest"]);
+    assert_eq!(fs::read(&lock).unwrap(), b"busy");
+    fs::remove_file(lock).unwrap();
+    assert!(
+        warning.contains("unrelated: staged host change"),
+        "{warning}"
+    );
+    assert!(warning.ends_with(&diff), "{warning}");
+    assert_eq!(fs::read(&index).unwrap(), staged);
     let log = terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 2);
-    assert!(log.contains("staged"), "{log}");
+    assert!(log.contains("unrelated: staged host change"), "{log}");
     assert_eq!(fs::read(index).unwrap(), staged);
     assert!(!f.root.join(".git/index.lock").exists());
     assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
@@ -569,7 +606,7 @@ fn history_refuses_a_staged_host_edit_and_leaves_the_index_intact() {
         fs::read_to_string(f.root.join("notes")).unwrap(),
         "original\n"
     );
-    assert_eq!(f.ok(&["diff", "latest"]), diff);
+    assert_eq!(f.ok(&["diff", "latest"]), warning);
 }
 
 #[test]

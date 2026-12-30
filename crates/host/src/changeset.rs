@@ -360,7 +360,9 @@ pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCo
         } else {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
-                history::review_series(&config, &record, &snapshot, &changes, &series, &action)?;
+                history::review_series(
+                    &id, &config, &record, &snapshot, &changes, &series, &action,
+                )?;
                 if !matches!(action, Action::Diff) {
                     fs::remove_file(path)
                         .context("applied commits but could not remove the saved set")?;
