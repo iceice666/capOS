@@ -82,13 +82,37 @@ claude '檢查最近改動'
 
 專案請求、私人 catalog、capOS 或 Codex 執行檔變更後，請重新檢查計畫並核准。`capos revoke` 會讓舊快捷指令和未套用的 profile 變更集失效，仍可用 `capos discard ID` 清除。
 
+### 在 Codex 使用 flake 的開發工具
+
+在可信的 Apple Silicon 主機專案根目錄執行一次。這會建置 `.#codex-tools`，並用 `cargo vendor --locked` 準備本專案的 crates.io 相依套件。主機缺少快取時會下載套件。兩個輸出由 `~/.config/capos/` 下的連結保留，避免 Nix 清除。
+
+```sh
+nix develop -c just macos-codex-prepare
+```
+
+在私人 catalog 加入以下區段，將路徑換成自己家目錄的絕對路徑。執行 `capos plan` 檢查工具包和原始碼的 Nix store 路徑，確認後用 `capos approve --fingerprint FINGERPRINT` 核准，再用 `direnv reload` 載入。
+
+```toml
+[codex.review.tools]
+bundle = "/Users/USER/.config/capos/codex-tools"
+vendor = "/Users/USER/.config/capos/codex-vendor"
+```
+
+- 工具包從預設 devShell 的 `nativeBuildInputs`（含 `packages`）和 `buildInputs` 取得執行檔，另補 Git、Nix、編譯工具和 SDK。沙箱不會執行主機的 `shellHook`、匯入 direnv 環境變數或繼承主機 PATH。工具若依賴額外服務或 shell 設定，仍可能受限。
+- 在 Codex 直接跑 `just check`、`just guests` 或 `cargo test --locked -p capos-script`。Cargo 使用臨時 HOME 和獨立的 `CARGO_TARGET_DIR`，只能離線解析相依套件。沙箱可執行暫存建置產物。Nix 可執行 `nix-instantiate --parse flake.nix` 或 `nix eval --offline --expr '1+1'`，無法連線主機 daemon 或啟動 `nix develop`。
+- Git 的初始提交只包含開啟工作階段時已過濾的副本。`git diff HEAD` 可檢查這次工作階段的修改。主機歷史和遠端設定不會帶入，審閱時只匯出檔案變更。
+- 修改 devShell、`flake.lock` 或 `Cargo.lock` 後，在主機重跑準備指令。輸出路徑改變時需重新檢查計畫並核准。請先處理舊核准下待審閱的變更集。進入目錄不會自動建置或核准新工具。
+
 ## 離線驗證
 
 ```sh
 nix develop -c just macos-codex-native
+nix develop -c just macos-codex-tools
 ```
 
-這會建置 capOS、用暫存 HOME 啟動已安裝的 Codex，分別測試 API 金鑰與訂閱模式的路由。兩者都由本機代理回覆 `capos-inference-ok`。最後會用 `gpt-6.3-astra` 的工具介面執行 `/bin/cat check.txt`，確認 Codex 能將檔案內容傳回本機代理。`--check` 本身只測文字回覆，不讀取登入檔或 API 金鑰，也無法確認訂閱是否有效。下列命令可在本機驗證互動介面、專案複製與終端還原。送出一則訊息，收到模擬回應後用 `/exit` 離開。
+第一條指令建置 capOS、用暫存 HOME 啟動已安裝的 Codex，分別測試 API 金鑰與訂閱模式的路由。兩者都由本機代理回覆 `capos-inference-ok`。接著會用 `gpt-6.3-astra` 的工具介面執行 `/bin/cat check.txt`，確認 Codex 能將檔案內容傳回本機代理。第二條指令驗證 Git 快照，並透過 Codex 的終端工具執行 devShell 指令和離線 Rust 測試。
+
+`--check` 本身只測文字回覆，不讀取登入檔或 API 金鑰，也無法確認訂閱是否有效。下列命令可在本機驗證互動介面、專案複製與終端還原。送出一則訊息，收到模擬回應後用 `/exit` 離開。
 
 ```sh
 target/debug/capos codex --native --subscription --check --project . --review --tty

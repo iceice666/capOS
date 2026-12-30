@@ -228,11 +228,33 @@ fn project_can_only_request_named_catalog_profiles() {
         "codex = ['review', 'review']",
         "codex = ['unlisted']",
         "[codex.review]\nbinary = '/bin/sh'",
+        "codex = ['review']\n[tools]\nbundle = '/tmp'",
         "codex = ['review']\nsubscription = false",
     ] {
         fs::write(f.root.join("capos.toml"), request).unwrap();
         let output = f.cli().arg("plan").output().unwrap();
         assert!(!output.status.success(), "{output:?}");
+    }
+}
+
+#[test]
+fn tool_grants_require_a_nix_store_output_outside_the_project() {
+    let f = Fixture::new();
+    let catalog = f.private.join("catalog.toml");
+    let original = fs::read_to_string(&catalog).unwrap();
+    for (path, reason) in [
+        (&f.root, "outside the project"),
+        (&f.private, "expected a Nix store output"),
+    ] {
+        fs::write(
+            &catalog,
+            format!(
+                "{original}\n[codex.review.tools]\nbundle = \"{}\"\n",
+                path.display()
+            ),
+        )
+        .unwrap();
+        rejected(f.cli().arg("plan").output().unwrap(), reason);
     }
 }
 

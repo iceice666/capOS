@@ -169,7 +169,7 @@ impl<'a> Sandbox<'a> {
 
 // The CLI has no reason to inherit a caller's open files or sockets.
 // Mark them before spawning, without closing anything capOS itself uses.
-fn isolate_descriptors() -> std::io::Result<()> {
+pub(crate) fn isolate_descriptors() -> std::io::Result<()> {
     for entry in fs::read_dir("/dev/fd")? {
         let Ok(fd) = entry?.file_name().to_string_lossy().parse::<i32>() else {
             continue;

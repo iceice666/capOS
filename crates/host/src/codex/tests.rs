@@ -42,6 +42,7 @@ fn profiles_accept_only_a_project_offline_check_and_one_literal_prompt() {
 
 struct ShellCheck {
     route: CodexInference,
+    command: &'static str,
     succeeded: AtomicBool,
 }
 
@@ -90,7 +91,7 @@ impl Destination for ShellCheck {
         let item = json!({
             "type": "custom_tool_call", "id":"ct_shell", "call_id":"call_shell",
             "namespace":"functions", "name":"exec", "status":"completed",
-            "input": r#"text(await tools.exec_command({cmd:"/bin/cat check.txt"}))"#
+            "input": format!("text(await tools.exec_command({}))", json!({"cmd":self.command, "yield_time_ms":15000}))
         });
         let events = [
             json!({"type":"response.created","response":{"id":"resp_shell","status":"in_progress","output":[]}}),
@@ -117,7 +118,42 @@ impl Destination for ShellCheck {
 #[test]
 #[ignore = "requires an installed native Codex CLI with Code Mode"]
 fn installed_codex_executes_a_shell_command_offline() {
+    check_shell(None, "/bin/cat check.txt");
+}
+
+#[test]
+#[ignore = "requires installed Codex and CAPOS_CODEX_TOOLS from .#codex-tools"]
+fn installed_codex_uses_the_approved_development_tools() {
+    let bundle = PathBuf::from(env::var_os("CAPOS_CODEX_TOOLS").unwrap())
+        .canonicalize()
+        .unwrap();
+    check_shell(
+        Some(tools::DevTools {
+            bundle,
+            vendor: None,
+        }),
+        r#"set -e
+git --version
+git status --porcelain
+git diff --exit-code HEAD
+test -z "$(git remote)"
+if nix store info --store daemon; then exit 9; fi
+nix --version
+test "$(nix eval --offline --expr '1+1')" = 2
+just --version
+python3 -c 'import pathlib, ssl'
+direnv version
+wasm-tools --version
+rustfmt --version
+cc --version
+cargo test --offline
+/bin/cat check.txt"#,
+    );
+}
+
+fn check_shell(tools: Option<tools::DevTools>, command: &'static str) {
     let check = Arc::new(ShellCheck {
+        command,
         route: CodexInference::check_subscription().with_request_limit(2),
         succeeded: AtomicBool::new(false),
     });
@@ -125,6 +161,7 @@ fn installed_codex_executes_a_shell_command_offline() {
         root: native::staging_root().unwrap(),
         binary: binary(None).unwrap(),
         settings: settings::render(&check.route.base_url(), false, None).unwrap(),
+        tools,
         streams: Streams {
             pipe: false,
             tty: false,
@@ -135,6 +172,15 @@ fn installed_codex_executes_a_shell_command_offline() {
     let work = session.root.path().join("scratch/work");
     fs::create_dir_all(&work).unwrap();
     fs::write(work.join("check.txt"), "capos-shell-ok").unwrap();
+    if let Some(tools) = &session.tools {
+        fs::write(
+            work.join("Cargo.toml"),
+            "[package]\nname='smoke'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n",
+        )
+        .unwrap();
+        fs::write(work.join("lib.rs"), "#[test] fn smoke() {}").unwrap();
+        baseline::initialize(&work, &tools.bundle).unwrap();
+    }
     let args = [
         "--no-daemon",
         "exec",

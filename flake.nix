@@ -11,6 +11,7 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       rust-overlay,
       ...
@@ -33,6 +34,45 @@
             }
           )
         );
+
+      # Seatbelt grants the tools and their runtime dependencies by store path.
+      # Resolve the closure when building the bundle, before launching Codex.
+      codexTools =
+        pkgs:
+        let
+          shell = self.devShells.${pkgs.stdenv.hostPlatform.system}.default;
+          tools = pkgs.buildEnv {
+            name = "capos-codex-bin";
+            # mkShell includes packages in nativeBuildInputs. Collect tools
+            # without running shellHook or importing the user's environment.
+            paths =
+              shell.nativeBuildInputs
+              ++ shell.buildInputs
+              ++ [
+                pkgs.stdenv.cc
+                pkgs.gnumake
+                pkgs.perl
+                pkgs.gitMinimal
+                pkgs.nix
+                pkgs.ripgrep
+              ];
+            pathsToLink = [ "/bin" ];
+          };
+          closure = pkgs.closureInfo {
+            rootPaths = [
+              tools
+              pkgs.apple-sdk
+              pkgs.libiconv
+            ];
+          };
+        in
+        pkgs.runCommand "capos-codex-tools" { } ''
+          mkdir -p "$out"
+          ln -s ${tools}/bin "$out/bin"
+          ln -s ${pkgs.libiconv}/lib "$out/lib"
+          ln -s ${pkgs.apple-sdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk "$out/sdk"
+          cp ${closure}/store-paths "$out/store-paths"
+        '';
 
       # The root file system of the microVM that `exec` runs commands in. It
       # holds only the closure of the tools below, not the host's Nix store.
@@ -116,6 +156,9 @@
             };
             guest-rootfs-rustfmt = mkGuestRootfs pkgs { extraPackages = guest: [ guest.rustfmt ]; };
           }
+        // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "aarch64-darwin") {
+          codex-tools = codexTools pkgs;
+        }
       );
 
       devShells = forEachSystem (

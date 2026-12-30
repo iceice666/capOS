@@ -11,6 +11,7 @@ pub(crate) struct CodexProfile {
     pub subscription: bool,
     #[serde(default)]
     pub inherit_config: bool,
+    pub tools: Option<crate::codex::tools::DevTools>,
     pub review: bool,
     pub tty: bool,
     pub model: Option<String>,
@@ -96,6 +97,13 @@ impl Preset for CodexProfile {
         if let Some(helper) = crate::codex::code_mode_host(&self.binary) {
             trusted(hash, root, &helper, false)?;
         }
+        if let Some(tools) = &mut self.tools {
+            tools.bundle = trusted(hash, root, &tools.bundle, true)?;
+            if let Some(vendor) = &mut tools.vendor {
+                *vendor = trusted(hash, root, vendor, true)?;
+            }
+            tools.validate()?;
+        }
         Ok(&self.command)
     }
 }
@@ -132,6 +140,15 @@ impl CodexProfile {
             "Codex {id} as {}  native macOS  {:?}",
             self.command, self.binary
         );
+        if let Some(tools) = &self.tools {
+            println!(
+                "  offline development tools and dependencies {:?} | run temporary builds | local Git snapshot",
+                tools.bundle
+            );
+            if let Some(vendor) = &tools.vendor {
+                println!("  read-only Cargo sources {vendor:?}");
+            }
+        }
         println!(
             "  project copy | {} | tty={} | inherit_config={} | model={:?} | timeout={} s | max_requests={}",
             if self.review {

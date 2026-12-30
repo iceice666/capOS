@@ -21,9 +21,11 @@ use super::native::{self, Sandbox};
 use super::profile::Profile;
 use super::{Streams, execute_vm};
 
+mod baseline;
 mod home;
 mod login;
 mod settings;
+pub(crate) mod tools;
 
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("mode").required(true).args(["native", "profile"])))]
@@ -144,13 +146,14 @@ struct Codex {
     root: tempfile::TempDir,
     binary: PathBuf,
     settings: String,
+    tools: Option<tools::DevTools>,
     streams: Streams,
     timeout: Duration,
     interrupts: Interrupts,
 }
 
 pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
-    let (binary, project, approval) = if let Some(name) = options.profile {
+    let (binary, project, approval, tools) = if let Some(name) = options.profile {
         let root = options.project.unwrap_or_else(|| ".".into());
         let (profile, approval) =
             Profile::load(config.clone(), root)?.codex(&name, options.activation.as_deref())?;
@@ -165,13 +168,14 @@ pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
             profile.binary,
             Some(approval.project.clone()),
             Some(approval),
+            profile.tools,
         )
     } else {
         let project = options
             .project
             .map(|path| path.canonicalize().context("cannot open Codex project"))
             .transpose()?;
-        (binary(options.binary)?, project, None)
+        (binary(options.binary)?, project, None, None)
     };
     let streams = Streams {
         pipe: options.pipe,
@@ -220,6 +224,7 @@ pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
         root: native::staging_root()?,
         binary,
         settings: settings::render(&base_url, options.inherit_config, project.as_deref())?,
+        tools,
         streams,
         timeout: Duration::from_secs(options.timeout),
         interrupts: Interrupts::install()?,
@@ -255,6 +260,9 @@ pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
         } else {
             let mount = DirWorkspace::open(&project)?.mount()?;
             WorkspaceCopy::codex().stage(&mount.dir, &work)?;
+        }
+        if let Some(tools) = &session.tools {
+            baseline::initialize(&work, &tools.bundle)?;
         }
     } else {
         fs::create_dir(&work)?;
@@ -325,6 +333,10 @@ impl Codex {
         fs::write(config.join("config.toml"), &self.settings)?;
         let mut sandbox = Sandbox::new(root, &self.binary, destination.clone(), READ_DENIAL)?;
         sandbox.policy.push_str(POLICY);
+        if let Some(tools) = &self.tools {
+            tools.configure(&mut sandbox, &scratch)?;
+            fs::write(config.join("AGENTS.md"), include_str!("codex/tools.md"))?;
+        }
         if let Some(helper) = code_mode_host(&self.binary) {
             native::parameter(&mut sandbox.cmd, "CODE_MODE_HOST", &helper)?;
             sandbox.policy.push_str(CODE_MODE_POLICY);

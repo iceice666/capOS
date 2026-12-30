@@ -1,6 +1,6 @@
 # Run inside `nix develop`.
 
-guest_target := "target/wasm32-unknown-unknown/release"
+guest_target := env("CARGO_TARGET_DIR", "target") / "wasm32-unknown-unknown/release"
 
 default: test
 
@@ -8,8 +8,8 @@ default: test
 guests:
     cargo build --release --target wasm32-unknown-unknown -p capos-guest-probe -p capos-guest-reader
     mkdir -p target/guests
-    wasm-tools component new {{guest_target}}/capos_guest_probe.wasm -o target/guests/probe.wasm
-    wasm-tools component new {{guest_target}}/capos_guest_reader.wasm -o target/guests/reader.wasm
+    wasm-tools component new {{quote(guest_target)}}/capos_guest_probe.wasm -o target/guests/probe.wasm
+    wasm-tools component new {{quote(guest_target)}}/capos_guest_reader.wasm -o target/guests/reader.wasm
 
 test:
     cargo test
@@ -83,6 +83,29 @@ macos-codex-native:
     target/debug/capos codex --native --subscription --check --max-requests 1
     cargo test -p capos --bin capos codex::tests::installed_codex_executes_a_shell_command_offline -- --ignored --exact
     bash probes/check-codex-profile.sh
+
+# Pin this project's devShell tools and locked crate sources for a private profile.
+[macos]
+macos-codex-prepare:
+    #!/bin/bash
+    set -euo pipefail
+    umask 077
+    config="$HOME/.config/capos"
+    mkdir -p "$config"
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    cargo vendor --locked --versioned-dirs "$tmp/vendor" > /dev/null
+    vendor=$(nix-store --add "$tmp/vendor")
+    nix build .#codex-tools --out-link "$config/codex-tools"
+    nix-store --realise "$vendor" --add-root "$config/codex-vendor"
+
+# Verify the filtered Git snapshot and run a build via Codex's real shell tool.
+[macos]
+macos-codex-tools:
+    bundle="$(nix build .#codex-tools --no-link --print-out-paths)" && \
+        CAPOS_CODEX_TOOLS="$bundle" cargo test -p capos --bin capos -- --ignored --exact --test-threads=1 \
+            codex::baseline::tests::git_diff_starts_at_the_filtered_project_copy \
+            codex::tests::installed_codex_uses_the_approved_development_tools
 
 # Test the installed macOS client with dummy credentials and no upstream.
 [macos]
