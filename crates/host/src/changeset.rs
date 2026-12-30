@@ -297,6 +297,22 @@ fn header(reader: &mut impl BufRead) -> Result<Record> {
     Ok(record)
 }
 
+// A second terminal can revoke or replace the approval while the
+// reviewer reads the diff. Recheck after the last answer, before export.
+pub(super) fn confirm_review(
+    recheck: impl Fn() -> Result<()> + Send + Sync + 'static,
+) -> Arc<dyn Approver> {
+    Arc::new(move |pending: &Pending| {
+        let decision = AskOnTerminal.decide(pending);
+        if !matches!(decision, Decision::Reject(_))
+            && let Err(e) = recheck()
+        {
+            return Decision::Reject(format!("rechecking authorization: {e}"));
+        }
+        decision
+    })
+}
+
 pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCode> {
     let latest = id == "latest" && !matches!(action, Action::Discard);
     ensure!(latest || valid_id(&id), "invalid change set ID");
@@ -384,17 +400,8 @@ pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCo
         io::stdin().is_terminal() && io::stderr().is_terminal(),
         "apply requires a terminal on stdin and stderr"
     );
-    let approve = move |pending: &Pending| {
-        let decision = AskOnTerminal.decide(pending);
-        if !matches!(decision, Decision::Reject(_))
-            && let Err(e) = record.grant(&config)
-        {
-            return Decision::Reject(format!("rechecking authorization: {e}"));
-        }
-        decision
-    };
-    let workspace =
-        Held::<dyn Workspace>::wrap(Arc::new(snapshot), Arc::new(approve), Outbox::default());
+    let approve = confirm_review(move || record.grant(&config).map(drop));
+    let workspace = Held::<dyn Workspace>::wrap(Arc::new(snapshot), approve, Outbox::default());
     let refused = workspace.export(&changes)?;
     fs::remove_file(path).context("applied changes but could not remove the saved set")?;
     for refusal in &refused {

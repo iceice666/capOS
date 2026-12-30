@@ -283,3 +283,111 @@ fn batch_checks_every_argument_list_before_starting_the_vm() {
         "not approved",
     );
 }
+
+#[path = "common/terminal.rs"]
+mod terminal;
+
+impl Fixture {
+    fn review() -> Self {
+        let f = Self::new();
+        let helper = f.private.join("helper");
+        // A successful helper export lets the real CLI reach its review
+        // prompt without needing a VM, an image or a hypervisor.
+        fs::write(
+            &helper,
+            r#"#!/bin/sh
+set -eu
+while [ "$1" != --control ]; do shift; done
+/bin/cp "${0%/*}/export.tar" "$2/changes/ws0.tar"
+echo ok > "$2/packed"
+echo 0 > "$2/exit"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let policy = f.private.join("catalog.toml");
+        let catalog = fs::read_to_string(&policy)
+            .unwrap()
+            .replace(
+                r#"helper = "/bin/sh""#,
+                &format!(r#"helper = "{}""#, helper.display()),
+            )
+            .replace(r#"access = "scratch""#, r#"access = "review""#);
+        fs::write(policy, catalog).unwrap();
+        fs::write(
+            f.root.join("capos.toml"),
+            PROJECT.replace("\"ro\"", "\"review\""),
+        )
+        .unwrap();
+        fs::write(f.root.join("src/notes"), "host\n").unwrap();
+        let mut archive =
+            tar::Builder::new(fs::File::create(f.private.join("export.tar")).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(6);
+        header.set_mode(0o644);
+        archive
+            .append_data(&mut header, "notes", &b"guest\n"[..])
+            .unwrap();
+        archive.finish().unwrap();
+        f.approve();
+        f
+    }
+}
+
+#[test]
+fn revocation_while_reviewing_prevents_immediate_and_deferred_writes() {
+    for deferred in [false, true] {
+        for reapprove in [false, true] {
+            let f = Fixture::review();
+            let args = if deferred {
+                f.ok(&["exec", "--app", "show", "--defer"]);
+                assert!(f.ok(&["diff", "latest"]).contains("+guest"));
+                &["apply", "latest"][..]
+            } else {
+                &["exec", "--app", "show"][..]
+            };
+            let log = terminal::terminal_with(
+                f.cli().args(args),
+                "allow?",
+                b"y\n",
+                if deferred { 2 } else { 3 },
+                || {
+                    f.ok(&["revoke"]);
+                    if reapprove {
+                        f.approve();
+                    }
+                },
+            );
+            let reason = if reapprove {
+                "project approval changed"
+            } else {
+                "not approved"
+            };
+            assert!(log.contains(reason), "{log}");
+            assert_eq!(
+                fs::read_to_string(f.root.join("src/notes")).unwrap(),
+                "host\n"
+            );
+            if deferred {
+                rejected(f.cli().args(["diff", "latest"]).output().unwrap(), reason);
+                rejected(f.cli().args(["apply", "latest"]).output().unwrap(), reason);
+            }
+        }
+    }
+}
+
+#[test]
+fn current_approval_permits_reviewed_edits() {
+    let f = Fixture::review();
+    terminal::terminal_with(
+        f.cli().args(["exec", "--app", "show"]),
+        "allow?",
+        b"y\n",
+        0,
+        || {},
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("src/notes")).unwrap(),
+        "guest\n"
+    );
+}

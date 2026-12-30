@@ -12,7 +12,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt as _};
 use capos::handlers::fs::{DirWorkspace, ReadOnly};
-use capos::handlers::hold::AskOnTerminal;
 use capos::handlers::vm::{VmConfig, VmExecutor, reviewed_grant};
 use capos::handlers::{Handler, Workspace};
 use serde::Deserialize;
@@ -668,11 +667,15 @@ impl Profile {
                     std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
                     "review requires a terminal"
                 );
-                reviewed_grant(
-                    app.grant,
-                    &self.root.join(&tool.workspace),
-                    Arc::new(AskOnTerminal),
-                )?
+                let config = self.config.clone();
+                let root = self.root.clone();
+                let approved = token.clone();
+                let approve = super::changeset::confirm_review(move || {
+                    let current = Profile::load(Some(config.clone()), root.clone())?;
+                    ensure!(current.approval()? == approved, "project approval changed");
+                    Ok(())
+                });
+                reviewed_grant(app.grant, &self.root.join(&tool.workspace), approve)?
             }
         };
         let mut argv = invocation(&tool, app.lang, steps)?;
