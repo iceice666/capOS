@@ -1041,6 +1041,9 @@ fn scratch_is_writable_only_for_one_boot_and_preserves_binary_output() {
             r#"
             test "$(cat ws/notes.txt)" = hello
             test ! -e "$HOME/state"
+            touch "$CARGO_TARGET_DIR/first-output"
+            test ! /ctl/run.sh -nt "$CARGO_TARGET_DIR/first-output"
+            test ! ws/notes.txt -nt "$CARGO_TARGET_DIR/first-output"
             echo changed > ws/notes.txt
             test "$(cat ws/notes.txt)" = changed
             touch "$HOME/state" "$TMPDIR/state" "$CARGO_TARGET_DIR/state"

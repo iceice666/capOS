@@ -101,3 +101,15 @@ linux-profile-bench runs="30":
     cargo build -p capos
     nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
     python3 probes/bench-vm.py --profiles --runs {{quote(runs)}}
+
+# Compare real cache transfer costs with controlled, guest-only padding.
+[macos]
+macos-cache-bench runs="5": macos
+    nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
+    target/with-vm python3 probes/bench-vm.py --cache-sizes --runs {{quote(runs)}}
+
+[linux]
+linux-cache-bench runs="5":
+    cargo build -p capos
+    nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
+    python3 probes/bench-vm.py --cache-sizes --runs {{quote(runs)}}

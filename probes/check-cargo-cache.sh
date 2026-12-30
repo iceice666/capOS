@@ -111,3 +111,19 @@ for pair in '0 1 miss' '0 1 hit' '1 0 miss'; do
     grep -q '"reason":"compiler-artifact"' "$base/out"
 done
 echo "Batch cache reuse and ordering passed"
+
+# A cold batch should compile once even when the guest RTC starts behind.
+"${cli[@]}" batch --app build --step "${steps[1]}" --step "${steps[1]}" \
+    >"$base/out" 2>"$base/log"
+grep -qx 'capos: Cargo cache miss' "$base/log"
+python3 - "$base/out" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as stream:
+    messages = map(json.loads, stream)
+    fresh = [m["fresh"] for m in messages if m["reason"] == "compiler-artifact"]
+if fresh != [False, True]:
+    raise SystemExit(f"expected one compilation followed by reuse, got {fresh}")
+PY
+echo "Repeated build reused the first step's output"

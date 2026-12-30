@@ -212,7 +212,7 @@ cargo_cache = {cache}
     )
 
 
-def measure_profile(base, case):
+def measure_profile(base, case, *, padded=False):
     root = base / "sample"
     cli = [CLI, "--config-dir", str(base / "config")]
     app = "cached" if case in ("miss", "hit") else "plain"
@@ -239,7 +239,12 @@ def measure_profile(base, case):
     # Cargo may rebuild again if the staged sources are newer than the
     # guest's first build timestamp. Count that work instead of excluding it.
     count = 5 if case == "five" else 1
-    if len(fresh) != count or fresh[0] != (case == "hit"):
+    if padded:
+        # One build script and one library. Verify both, including on a hit.
+        expected = [case == "hit"] * 2
+        if fresh != expected:
+            raise RuntimeError(f"{case}: expected {expected}, got {fresh}: {log}")
+    elif len(fresh) != count or fresh[0] != (case == "hit"):
         raise RuntimeError(f"{case}: unexpected Cargo freshness {fresh}: {log}")
     return {
         "case": case,
@@ -247,6 +252,51 @@ def measure_profile(base, case):
         "rebuilds": fresh.count(False),
         "rss_mib": usage.ru_maxrss / (1048576 if sys.platform == "darwin" else 1024),
     }
+
+
+# Vary only the uncompressed target payload. Keep padding inside the VM so
+# source staging and the amount of code to compile remain comparable.
+PADDING_MIB = (0, 8, 32, 60)
+PAD_BUILD = """
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    let path = std::path::PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap());
+    std::fs::File::create(path.join("padding")).unwrap().set_len(SIZE).unwrap();
+}
+"""
+
+
+def cache_sizes(base, rounds, rng):
+    project = base / "sample/project"
+    profile_fixture(base)
+    rows = []
+    cases = ("plain", "miss", "hit")
+    with open("target/bench-cache-sizes.csv", "w", newline="") as stream:
+        for trial in range(rounds):
+            (project / "src/m0.rs").write_text(f"pub fn value() -> usize {{ {trial} }}\n")
+            for size in rng.sample(PADDING_MIB, len(PADDING_MIB)):
+                (project / "build.rs").write_text(PAD_BUILD.replace("SIZE", str(size << 20)))
+                order = list(cases)
+                order.insert(rng.randrange(3), order.pop(0))
+                for case in order:
+                    row = measure_profile(base, case, padded=True)
+                    row["case"] = f"{size}MiB-{case}"
+                    if case == "plain":
+                        row["slot_mib"] = None
+                    else:
+                        slot, = (base / "config").glob("cargo-*-cached")
+                        slot_size = slot.stat().st_size
+                        if not (size << 20) < slot_size <= (64 << 20) + 64:
+                            raise RuntimeError(f"unexpected cache file size: {slot_size}")
+                        row["slot_mib"] = slot_size / 1048576
+                    if not rows:
+                        writer = csv.DictWriter(stream, fieldnames=row)
+                        writer.writeheader()
+                    writer.writerow(row)
+                    rows.append(row)
+                stream.flush()
+                print(f"{trial + 1}/{rounds} +{size} MiB", file=sys.stderr)
+    report(rows, [f"{n}MiB-{case}" for n in PADDING_MIB for case in cases])
 
 
 def report(rows, cases):
@@ -262,8 +312,11 @@ def report(rows, cases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=30)
-    parser.add_argument("--profiles", action="store_true",
-                        help="measure approved Cargo apps and batch execution")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--profiles", action="store_true",
+                      help="measure approved Cargo apps and batch execution")
+    mode.add_argument("--cache-sizes", action="store_true",
+                      help="compare cold, publish and restore costs at four cache sizes")
     options = parser.parse_args()
     if options.runs < 1:
         parser.error("--runs must be positive")
@@ -273,6 +326,8 @@ def main():
         base = Path(directory).resolve()
         for name in ("config", "temp"):
             (base / name).mkdir(mode=0o700)
+        if options.cache_sizes:
+            return cache_sizes(base, options.runs, rng)
         if options.profiles:
             profile_fixture(base)
             cases, run, output = PROFILE_CASES, measure_profile, "target/bench-profiles.csv"

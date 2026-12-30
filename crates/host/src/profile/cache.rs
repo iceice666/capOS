@@ -2,7 +2,7 @@
 //! executable guest data. Never unpack it on the host or share a host target.
 use super::*;
 use capos::handlers::{HandlerSet, fs::Unreviewed};
-use std::io::{self, Seek};
+use std::io::{self, Seek, SeekFrom};
 
 pub(super) const MOUNT: &str = "capos-cache";
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -66,6 +66,25 @@ fn regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+// Hash exactly the bytes that reach the temporary file. Never reopen a
+// guest-provided path between verification and copying.
+fn copy_archive(mut input: impl Read, mut output: impl Write, len: u64) -> Result<[u8; 32]> {
+    ensure!((1..=MAX_BYTES).contains(&len), "invalid cache size");
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut remaining = len as usize;
+    while remaining != 0 {
+        let n = remaining.min(buffer.len());
+        let chunk = &mut buffer[..n];
+        input.read_exact(chunk)?;
+        output.write_all(chunk)?;
+        hash.update(&*chunk);
+        remaining -= n;
+    }
+    ensure!(input.read(&mut buffer[..1])? == 0, "cache grew during copy");
+    Ok(hash.finalize().into())
+}
+
 pub(super) struct Cache {
     temp: tempfile::TempDir,
     slot: PathBuf,
@@ -123,10 +142,7 @@ impl Cache {
         let mut expected = [0; 32];
         file.read_exact(&mut expected)?;
         let mut temp = tempfile::NamedTempFile::new_in(self.temp.path())?;
-        io::copy(&mut file.take(MAX_BYTES + 1), &mut temp)?;
-        temp.rewind()?;
-        let mut hash = Sha256::new();
-        if io::copy(&mut temp, &mut hash)? > MAX_BYTES || hash.finalize()[..] != expected {
+        if copy_archive(file, &mut temp, meta.len() - 64)? != expected {
             return Ok(false);
         }
         temp.persist(self.temp.path().join("target.tar"))?;
@@ -159,16 +175,16 @@ impl Cache {
         if self.hit {
             return Ok(());
         }
-        let mut input = regular(&self.temp.path().join("target.tar"))
+        let input = regular(&self.temp.path().join("target.tar"))
             .context("guest could not pack the target directory within 64 MiB")?;
-        let mut hash = Sha256::new();
-        let len = io::copy(&mut (&mut input).take(MAX_BYTES + 1), &mut hash)?;
-        ensure!((1..=MAX_BYTES).contains(&len), "invalid cache size");
-        input.rewind()?;
+        let len = input.metadata()?.len();
         let mut output = tempfile::NamedTempFile::new_in(config)?;
         output.write_all(&self.key)?;
-        output.write_all(&hash.finalize())?;
-        io::copy(&mut input.take(len), &mut output)?;
+        let checksum_offset = output.stream_position()?;
+        output.write_all(&[0; 32])?;
+        let checksum = copy_archive(input, &mut output, len)?;
+        output.seek(SeekFrom::Start(checksum_offset))?;
+        output.write_all(&checksum)?;
         let _lock = lock_config(config)?;
         let profile = Profile::load(Some(config.into()), root.into())?;
         ensure!(
@@ -177,5 +193,26 @@ impl Cache {
         );
         output.persist(self.slot)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_checksum_covers_the_copied_bytes_including_a_partial_block() {
+        let bytes: Vec<_> = (0..131_075).map(|n| n as u8).collect();
+        let mut saved = Vec::new();
+        let checksum = copy_archive(bytes.as_slice(), &mut saved, bytes.len() as u64).unwrap();
+        assert_eq!(saved, bytes);
+        assert_eq!(checksum[..], Sha256::digest(&saved)[..]);
+    }
+
+    #[test]
+    fn cache_copy_rejects_truncation_growth_and_invalid_sizes() {
+        for len in [0, 2, 4, MAX_BYTES + 1] {
+            assert!(copy_archive(&b"abc"[..], io::sink(), len).is_err());
+        }
     }
 }

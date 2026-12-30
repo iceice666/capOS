@@ -215,6 +215,8 @@ impl Executor for VmExecutor {
             });
         }
         std::fs::write(control.join("mounts"), table).map_err(|e| failed("mounts", &e))?;
+        // Guest init uses this file's mtime as a clock floor. Write it only
+        // after all workspace copies are complete.
         std::fs::write(control.join("run.sh"), command_line(argv))
             .map_err(|e| failed("run.sh", &e))?;
 

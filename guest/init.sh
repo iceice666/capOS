@@ -26,6 +26,18 @@ mount -t tmpfs tmpfs /work || fail "cannot mount /work"
 export HOME=/tmp/home TMPDIR=/tmp/tmp CARGO_TARGET_DIR=/tmp/target
 mkdir -m 700 "$HOME" "$TMPDIR" "$CARGO_TARGET_DIR" || fail "cannot prepare temporary directories"
 
+# The virtual RTC can start a fraction of a second behind the host. A build
+# then sees freshly staged sources as newer than its own outputs. run.sh is
+# host-created after staging, before any guest command. Never take the time
+# from a project file, which could have an arbitrary future timestamp.
+if [ -s /ctl/mounts ] && [ /ctl/run.sh -nt "$CARGO_TARGET_DIR" ]; then
+    staged=$(date -r /ctl/run.sh +%s.%N) || fail "cannot read staging time"
+    now=$(date +%s%N) || fail "cannot read guest time"
+    if [ "${staged%.*}${staged#*.}" -gt "$now" ]; then
+        date -s "@$staged" >/dev/null || fail "cannot advance guest clock"
+    fi
+fi
+
 # Every workspace is shared read-only. One that takes changes gets a layer
 # on top, in memory, which holds everything the command writes. The host
 # reads that layer afterwards and decides what to keep.
