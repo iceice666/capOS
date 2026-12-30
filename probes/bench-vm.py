@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import json
 import math
 import os
 import random
@@ -45,8 +46,7 @@ df -k /tmp /layers
 """
 
 
-def fixtures(base):
-    project = base / "project"
+def cargo_fixture(project):
     src = project / "src"
     src.mkdir(parents=True)
     (project / "Cargo.toml").write_text(
@@ -58,6 +58,11 @@ def fixtures(base):
         modules.append(f"pub mod m{n};\n")
         (src / f"m{n}.rs").write_text(f"pub fn value() -> usize {{ {n} }}\n")
     (src / "lib.rs").write_text("".join(modules))
+
+
+def fixtures(base):
+    project = base / "project"
+    cargo_fixture(project)
     formatter = base / "formatter"
     formatter.mkdir()
     (formatter / "lib.rs").write_text("pub fn value()->usize{42}\n")
@@ -163,9 +168,90 @@ def measure(base, case):
     }
 
 
-def report(rows):
+PROFILE_CASES = ("plain", "miss", "hit", "five")
+
+
+def profile_fixture(base):
+    root = base / "sample"
+    root.mkdir()
+    cargo_fixture(root / "project")
+    config = base / "config"
+    env = environment(base, "build")
+    helper = env.get("CAPOS_VM_HELPER", str(Path(CLI).resolve()))
+    catalog = (
+        f'helper = {json.dumps(helper)}\n'
+        f'libkrun = {json.dumps(env["CAPOS_LIBKRUN"])}\n'
+    )
+    project = ""
+    for app in ("plain", "cached"):
+        cache = "true" if app == "cached" else "false"
+        catalog += f"""
+[apps.{app}]
+command = "bench-{app}"
+rootfs = {json.dumps(env["CAPOS_ROOTFS"])}
+entry = "/bin/cargo"
+workspace = "project"
+access = "scratch"
+arguments = "any"
+cargo_cache = {cache}
+"""
+        project += f"""
+[apps.{app}]
+cwd = "project"
+workspace = {{ project = "scratch" }}
+cargo_cache = {cache}
+"""
+    (config / "catalog.toml").write_text(catalog)
+    (root / "capos.toml").write_text(project)
+    cli = [CLI, "--config-dir", str(config)]
+    plan = subprocess.check_output(cli + ["plan", "--project", str(root)], env=env)
+    token = plan.split()[-1].decode()
+    subprocess.run(
+        cli + ["approve", "--project", str(root), "--fingerprint", token],
+        check=True, env=env,
+    )
+
+
+def measure_profile(base, case):
+    root = base / "sample"
+    cli = [CLI, "--config-dir", str(base / "config")]
+    app = "cached" if case in ("miss", "hit") else "plain"
+    options = ["--project", str(root), "--app", app]
+    build = ["build", "--offline", "--message-format=json"]
+    if case == "five":
+        args = cli + ["batch"] + options + ["--step", json.dumps(build)] * 5
+    else:
+        args = cli + ["exec"] + options + ["--"] + build
+    env = environment(base, "build")
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        start = time.monotonic_ns()
+        with subprocess.Popen(args, env=env, stdout=out, stderr=err) as child:
+            _, status, usage = os.wait4(child.pid, 0)
+            elapsed = time.monotonic_ns() - start
+            child.returncode = os.waitstatus_to_exitcode(status)
+        err.seek(0)
+        log = err.read().decode()
+        if child.returncode or (app == "cached" and f"capos: Cargo cache {case}" not in log):
+            raise RuntimeError(f"{case}: {log}")
+        out.seek(0)
+        messages = [json.loads(line) for line in out]
+    fresh = [m["fresh"] for m in messages if m["reason"] == "compiler-artifact"]
+    # Cargo may rebuild again if the staged sources are newer than the
+    # guest's first build timestamp. Count that work instead of excluding it.
+    count = 5 if case == "five" else 1
+    if len(fresh) != count or fresh[0] != (case == "hit"):
+        raise RuntimeError(f"{case}: unexpected Cargo freshness {fresh}: {log}")
+    return {
+        "case": case,
+        "total_ms": elapsed / 1e6,
+        "rebuilds": fresh.count(False),
+        "rss_mib": usage.ru_maxrss / (1048576 if sys.platform == "darwin" else 1024),
+    }
+
+
+def report(rows, cases):
     print("case metric p50 p95 max")
-    for case in CASES:
+    for case in cases:
         for key in list(rows[0])[1:]:
             values = sorted(r[key] for r in rows if r["case"] == case and r[key] is not None)
             if values:
@@ -176,6 +262,8 @@ def report(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=30)
+    parser.add_argument("--profiles", action="store_true",
+                        help="measure approved Cargo apps and batch execution")
     options = parser.parse_args()
     if options.runs < 1:
         parser.error("--runs must be positive")
@@ -185,11 +273,24 @@ def main():
         base = Path(directory).resolve()
         for name in ("config", "temp"):
             (base / name).mkdir(mode=0o700)
-        fixtures(base)
-        with open("target/bench-vm.csv", "w", newline="") as stream:
+        if options.profiles:
+            profile_fixture(base)
+            cases, run, output = PROFILE_CASES, measure_profile, "target/bench-profiles.csv"
+        else:
+            fixtures(base)
+            cases, run, output = CASES, measure, "target/bench-vm.csv"
+        with open(output, "w", newline="") as stream:
             for trial in range(options.runs):
-                for case in rng.sample(CASES, len(CASES)):
-                    row = measure(base, case)
+                order = rng.sample(cases, len(cases))
+                if options.profiles:
+                    # Force a real miss without touching the private cache.
+                    (base / "sample/project/src/m0.rs").write_text(
+                        f"pub fn value() -> usize {{ {trial} }}\n"
+                    )
+                    if order.index("miss") > order.index("hit"):
+                        order.reverse()
+                for case in order:
+                    row = run(base, case)
                     if not rows:
                         writer = csv.DictWriter(stream, fieldnames=row)
                         writer.writeheader()
@@ -197,7 +298,7 @@ def main():
                     rows.append(row)
                 stream.flush()
                 print(f"{trial + 1}/{options.runs}", file=sys.stderr)
-    report(rows)
+    report(rows, cases)
 
 
 if __name__ == "__main__":

@@ -238,3 +238,44 @@ fn cargo_cache_requires_both_grants_and_pins_the_compiler() {
     fs::write(bin.join("rustc"), "replacement").unwrap();
     rejected(f.cli().arg("activate").output().unwrap(), "stale");
 }
+
+#[test]
+fn batch_checks_every_argument_list_before_starting_the_vm() {
+    let f = Fixture::new();
+    f.approve();
+    for (second, why) in [
+        (r#"["../outside"]"#, "arguments outside catalog policy"),
+        (r#"["--help"]"#, "arguments outside catalog policy"),
+        (r#"["a\u0000b"]"#, "step 2 contains a NUL"),
+        (r#"[123]"#, "step 2 requires a JSON array"),
+        (r#""private-value""#, "step 2 requires a JSON array"),
+    ] {
+        let output = f
+            .cli()
+            .args([
+                "batch",
+                "--app",
+                "show",
+                "--step",
+                r#"["first"]"#,
+                "--step",
+                second,
+            ])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            log.contains("step 2") && !log.contains("private-value"),
+            "{log}"
+        );
+        rejected(output, why);
+    }
+    f.ok(&["revoke"]);
+    rejected(
+        f.cli()
+            .args(["batch", "--app", "show", "--step", "[]"])
+            .output()
+            .unwrap(),
+        "not approved",
+    );
+}

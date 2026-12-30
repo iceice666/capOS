@@ -475,7 +475,7 @@ impl Profile {
         mut self,
         name: &str,
         profile: Option<String>,
-        args: Vec<String>,
+        steps: Vec<Vec<String>>,
         limits: Limits,
         defer: bool,
     ) -> Result<ExitCode> {
@@ -489,7 +489,11 @@ impl Profile {
                 "inactive wrapper or outside approved project"
             );
         }
-        self.app(name, &args)?;
+        ensure!(!steps.is_empty(), "missing app invocation");
+        for (index, args) in steps.iter().enumerate() {
+            self.app(name, args)
+                .with_context(|| format!("step {}", index + 1))?;
+        }
         let app = self.apps.remove(name).unwrap();
         ensure!(
             !defer || app.mode == Mode::Review,
@@ -531,19 +535,7 @@ impl Profile {
                 )?
             }
         };
-        let mut argv = vec![
-            "/bin/sh".into(),
-            "-ec".into(),
-            "cd \"$1\"; shift; exec \"$@\"".into(),
-            "capos".into(),
-            format!("/work/{}", tool.workspace),
-        ];
-        if app.lang {
-            let lang = std::env::var("LANG").context("requested LANG is not available")?;
-            argv.extend(["/bin/env".to_string(), format!("LANG={lang}")]);
-        }
-        argv.push(tool.entry);
-        argv.extend(args);
+        let mut argv = invocation(&tool, app.lang, steps)?;
         let mut grants = vec![(tool.workspace, Handler::Workspace(workspace))];
         let cache = if let Some(baseline) = snapshot {
             let cache = cache::Cache::prepare(
@@ -580,6 +572,47 @@ impl Profile {
         }
         Ok(result)
     }
+}
+
+// Only host-generated argument counts enter Bash arithmetic. All user values
+// remain positional parameters, including empty strings and shell syntax.
+fn invocation(tool: &Tool, lang: bool, steps: Vec<Vec<String>>) -> Result<Vec<String>> {
+    let mut command = Vec::new();
+    if lang {
+        let value = std::env::var("LANG").context("requested LANG is not available")?;
+        command.extend(["/bin/env".to_string(), format!("LANG={value}")]);
+    }
+    command.push(tool.entry.clone());
+    let mut argv = vec![
+        "/bin/sh".into(),
+        "-ec".into(),
+        r#"cd "$1"; shift; exec "$@""#.into(),
+        "capos".into(),
+        format!("/work/{}", tool.workspace),
+    ];
+    if steps.len() == 1 {
+        argv.extend(command);
+        argv.extend(steps.into_iter().flatten());
+    } else {
+        argv[0] = "/bin/bash".into();
+        argv[2] = r#"
+            cd "$1"
+            shift
+            while (( $# )); do
+                count=$1
+                shift
+                "${@:1:count}" || exit $?
+                shift "$count"
+            done
+        "#
+        .into();
+        for args in steps {
+            argv.push((command.len() + args.len()).to_string());
+            argv.extend(command.iter().cloned());
+            argv.extend(args);
+        }
+    }
+    Ok(argv)
 }
 
 fn name_token(token: &str) -> bool {

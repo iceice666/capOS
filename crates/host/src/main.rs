@@ -105,6 +105,22 @@ enum Command {
     /// Delete a saved change set without touching its workspace.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Discard { id: String },
+    /// Run an approved app repeatedly in one offline VM, stopping on failure.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    Batch {
+        #[arg(long)]
+        app: String,
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        /// Repeat for each invocation, e.g. --step '["build","--offline"]'.
+        #[arg(long = "step", required = true, value_name = "JSON")]
+        steps: Vec<String>,
+        /// Save one combined review export after every step succeeds.
+        #[arg(long)]
+        defer: bool,
+        #[command(flatten)]
+        limits: Limits,
+    },
     /// Run a Linux command offline in a fresh microVM, starting in /work.
     Exec {
         /// Run an approved project app with its catalog entry and workspace.
@@ -306,6 +322,28 @@ fn real_main() -> Result<ExitCode> {
         Command::Apply { id } => changeset::run(cli.config_dir, id, changeset::Action::Apply),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Discard { id } => changeset::run(cli.config_dir, id, changeset::Action::Discard),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Batch {
+            app,
+            project,
+            steps,
+            defer,
+            limits,
+        } => {
+            let steps = steps
+                .into_iter()
+                .enumerate()
+                .map(|(i, step)| {
+                    let args: Vec<String> = serde_json::from_str(&step)
+                        .map_err(|_| anyhow!("step {} requires a JSON array of strings", i + 1))?;
+                    if args.iter().any(|arg| arg.contains('\0')) {
+                        bail!("step {} contains a NUL byte", i + 1);
+                    }
+                    Ok(args)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            profile::Profile::load(cli.config_dir, project)?.run(&app, None, steps, limits, defer)
+        }
         Command::Exec {
             app,
             project,
@@ -327,7 +365,7 @@ fn real_main() -> Result<ExitCode> {
                     cli.config_dir,
                     project.unwrap_or_else(|| ".".into()),
                 )?
-                .run(&name, profile, argv, limits, defer);
+                .run(&name, profile, vec![argv], limits, defer);
                 #[cfg(not(any(
                     target_os = "linux",
                     all(target_os = "macos", target_arch = "aarch64")

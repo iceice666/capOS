@@ -89,3 +89,15 @@ linux-bench runs="30":
     nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
     nix build .#guest-rootfs-rustfmt --out-link target/guest-rootfs-rustfmt
     python3 probes/bench-vm.py --runs {{quote(runs)}}
+
+# Measure actual profile approval checks, cache transfer and batch execution.
+[macos]
+macos-profile-bench runs="30": macos
+    nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
+    target/with-vm python3 probes/bench-vm.py --profiles --runs {{quote(runs)}}
+
+[linux]
+linux-profile-bench runs="30":
+    cargo build -p capos
+    nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
+    python3 probes/bench-vm.py --profiles --runs {{quote(runs)}}

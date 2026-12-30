@@ -99,3 +99,15 @@ build hit --lib
 cd "$base/second"
 build hit
 echo "Private Cargo cache isolation, invalidation and revocation passed"
+
+# A batch shares one cache slot. Changing only the order must invalidate it.
+steps=('["--version"]' '["build","--offline","--message-format=json"]')
+for pair in '0 1 miss' '0 1 hit' '1 0 miss'; do
+    read -r first second expected <<< "$pair"
+    "${cli[@]}" batch --app build --step "${steps[$first]}" --step "${steps[$second]}" \
+        >"$base/out" 2>"$base/log"
+    grep -qx "capos: Cargo cache $expected" "$base/log"
+    grep -q '^cargo ' "$base/out"
+    grep -q '"reason":"compiler-artifact"' "$base/out"
+done
+echo "Batch cache reuse and ordering passed"

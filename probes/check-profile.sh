@@ -47,6 +47,25 @@ src = "review"
 TOML
 "$cli" approve --fingerprint "$("$cli" plan | awk '/^fingerprint/{print $2}')"
 test "$("$cli" exec --app show -- 'my file')" = bar
+# Literal shell syntax is part of the filename. Both calls run in order.
+echo literal > 'src/$(false)'
+test "$("$cli" batch --app show --step '["my file"]' --step '["$(false)"]')" = $'bar\nliteral'
+# The first edit stays private on failure. The third step must never run.
+status=0
+"$cli" batch --app edit --defer --step '["-i","s/bar/baz/","my file"]' \
+    --step '["p","missing"]' --step '["p","my file"]' >"$base/output" 2>"$base/failed" || status=$?
+test "$status" -eq 2
+test ! -s "$base/output"
+grep -q 'missing' "$base/failed"
+if grep -q 'saved change set' "$base/failed"; then exit 1; fi
+test "$(cat 'src/my file')" = bar
+# The second edit must see the first, with just one combined review.
+"$cli" batch --app edit --defer --step '["-i","s/bar/baz/","my file"]' \
+    --step '["-i","s/baz/final/","my file"]' 2>"$base/batch"
+batch_id=$(awk '/^capos: saved change set /{print $NF}' "$base/batch")
+"$cli" diff "$batch_id" | grep -F '+final'
+"$cli" discard "$batch_id"
+test "$(cat 'src/my file')" = bar
 bin=$("$cli" activate)
 test "$("$bin/my-vm-cat" 'my file')" = bar
 echo "use capos" > .envrc

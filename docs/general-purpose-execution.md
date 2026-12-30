@@ -176,6 +176,22 @@ src = "review"
 
 `access` 上限由低到高是 `ro`、`scratch`、`review`。審閱回寫仍需另外在終端核准。參數模式 `none`（預設）拒絕所有參數，`paths` 僅允許不以短橫線開頭且不含上層目錄的相對路徑，`any` 逐項轉送任意參數。參數檢查不限制工具在 VM 中啟動子程序。環境變數目前只支援雙方明列的 `LANG`。工具名稱、命令名稱及目錄名稱須以小寫英文字母開頭，最多 64 個字元，另可使用數字、點、底線與短橫線。
 
+### 同一個 app 的批次執行
+
+`capos batch` 讓已核准的同一個 app 在一次開機內依序執行。每個 `--step` 是一個 JSON 字串陣列，只包含該次呼叫的參數。空陣列 `[]` 表示無參數。以本頁的 `fmt` 和下節的 `build` 設定為例，先核准對應專案再執行。
+
+```sh
+capos batch --app fmt --defer \
+  --step '["main.rs"]' --step '["lib.rs"]'
+
+capos batch --app build \
+  --step '["build","--offline"]' --step '["test","--offline"]'
+```
+
+主機先按 catalog 逐步檢查全部參數。任一步不符合權限，整批都不啟動。參數按原值傳入，保留空字串和空格。每步都使用同一個 entry、cwd 與環境授權。全部步驟共用工作區、HOME、暫存檔、程序環境和 VM 資源上限，前一步留下的檔案或背景程序可能影響後續步驟。只把信任範圍一致的工作放在一起。批次中途撤權和單次呼叫一樣，不會中止已啟動的 VM。
+
+遇到非零退出碼就停止並回傳該退出碼。各步輸出按串流合併，整批共用逾時和輸出上限。`review` 在全部成功後只審查一次合併差異，搭配 `--defer` 只保留一個變更集。開啟 Cargo 快取時，所有步驟的參數、順序和分組都納入快取鍵，整批成功才會嘗試發布。
+
 ### 離線 Cargo 短期快取
 
 預設關閉。只有私人 catalog 和專案都明列 `cargo_cache = true`，且使用 `/bin/cargo` 與 `scratch` 時才會啟用。請保留工作區名稱 `capos-cache` 給快取掛載。Apple Silicon 可執行 `nix develop -c just macos-cargo` 建立映像並測試。Linux 可在前述 Cargo 開發環境執行 `CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" bash probes/check-cargo-cache.sh`。
@@ -304,6 +320,6 @@ Rust helper 已用精簡 guest 重跑上表的掛載和 vsock 測試，步驟見
 
 ### 如何判斷值得繼續
 
-[VM 效能量測](vm-benchmarks.md) 已在 Apple Silicon 對空命令、rustfmt、Cargo 完整建置、還原快取與同一次開機連跑五次各測量 30 輪。合成 Cargo 專案還原快取後，總時間中位數從 636 ms 降至 408 ms。已加入按專案與授權隔離的選用 Cargo 快取。上述數字來自量測用的合成流程，未包含正式快取的基準驗證成本。正式執行路徑仍使用一次性 VM。
+[VM 效能量測](vm-benchmarks.md) 已在 Apple Silicon 對空命令、rustfmt、Cargo 完整建置、還原快取與同一次開機連跑五次各測量 30 輪。合成 Cargo 專案還原快取後，總時間中位數從 636 ms 降至 408 ms。另以正式專案流程量測，包含快照與驗證成本時，單次建置中位耗時為關閉快取 562 ms、未命中 639 ms、命中 343 ms。使用批次執行連建五次共需 713 ms（中位數）。正式執行路徑仍使用一次性 VM。
 
 Linux KVM 仍需獨立驗證。執行 VM 測試時，將跳過和通過分開。後續需補測主機與 guest 暫存空間的峰值、閒置資源及跨終端撤權。現有結果無法推論其他 CLI 的相容性或跨平台隔離保證。
