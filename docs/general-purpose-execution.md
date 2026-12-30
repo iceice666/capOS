@@ -176,6 +176,37 @@ src = "review"
 
 `access` 上限由低到高是 `ro`、`scratch`、`review`。審閱回寫仍需另外在終端核准。參數模式 `none`（預設）拒絕所有參數，`paths` 僅允許不以短橫線開頭且不含上層目錄的相對路徑，`any` 逐項轉送任意參數。參數檢查不限制工具在 VM 中啟動子程序。環境變數目前只支援雙方明列的 `LANG`。工具名稱、命令名稱及目錄名稱須以小寫英文字母開頭，最多 64 個字元，另可使用數字、點、底線與短橫線。
 
+### 離線 Cargo 短期快取
+
+預設關閉。只有私人 catalog 和專案都明列 `cargo_cache = true`，且使用 `/bin/cargo` 與 `scratch` 時才會啟用。請保留工作區名稱 `capos-cache` 給快取掛載。Apple Silicon 可執行 `nix develop -c just macos-cargo` 建立映像並測試。Linux 可在前述 Cargo 開發環境執行 `CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" bash probes/check-cargo-cache.sh`。
+
+```toml
+# 加入私人 catalog.toml
+[apps.build]
+command = "project-cargo"
+rootfs = "/opt/capos/target/guest-rootfs-cargo"
+entry = "/bin/cargo"
+workspace = "crate"
+access = "scratch"
+arguments = "any"
+cargo_cache = true
+```
+
+```toml
+# 專案 capos.toml，Cargo.toml 位於 crate/ 內
+[apps.build]
+cwd = "crate"
+cargo_cache = true
+[apps.build.workspace]
+crate = "scratch"
+```
+
+執行 `capos plan` 時會顯示快取的範圍與上限。依下節核准後，可連續執行兩次 `capos exec --app build -- build --offline`。CLI 在 stderr 顯示 `Cargo cache miss` 或 `Cargo cache hit`。命中表示主機交付了驗證過摘要的封包，Cargo 仍會自行判斷是否重建。
+
+- 每次都從新的 VM 和工作區副本開始。快取綁定專案、app、同一次核准、工具鏈身分、整棵工作區的基準摘要、參數、獲准的 LANG、CPU 與記憶體。即使只改一個檔案也會重新建置。工具鏈沿用 profile 的可信映像假設，另檢查 `/bin/rustc` 所指檔案的身分。
+- 每個專案的每個 app 在私人設定目錄只有一個 `cargo-<專案摘要>-<app>` 檔案。未命中時，成功的建置才會嘗試儲存 `CARGO_TARGET_DIR`，發布前重查核准並以原子更名替換。快取封包最多 64 MiB，有效期一小時，讀取不續期。過期檔案在下次成功替換或 `capos revoke` 時清除。撤權不會中斷已啟動的 VM。
+- **快取可能含可執行檔和機密資料。** Guest 內的建置腳本可影響封包內容。主機只轉存封包，在下一次符合條件的 guest 內解包。還原時調整建置產物時間以補償主機與 guest 時差，保留原始碼時間。專案目錄、HOME 和 registry 快取都不會回寫。若建置依賴即時外部狀態或非確定性輸出，請保持關閉。
+
 ### 手動啟用
 
 對不信任的 repo，從可信 shell 明確指定 `--project`，不要執行該 repo 的 `.envrc` 或 flake。先檢查計畫列出的所有 app、路徑和權限。即使提供 `--app` 驗證參數，核准範圍仍包含整份專案請求。請使用已核對的 fingerprint，不要自動核准新計畫。
@@ -273,6 +304,6 @@ Rust helper 已用精簡 guest 重跑上表的掛載和 vsock 測試，步驟見
 
 ### 如何判斷值得繼續
 
-[VM 效能量測](vm-benchmarks.md) 已在 Apple Silicon 對空命令、rustfmt、Cargo 完整建置、還原快取與同一次開機連跑五次各測量 30 輪。合成 Cargo 專案還原快取後，總時間中位數從 636 ms 降至 408 ms。優先評估按專案與授權隔離的快取，以及同一次授權下的批次執行。正式執行路徑仍使用一次性 VM。
+[VM 效能量測](vm-benchmarks.md) 已在 Apple Silicon 對空命令、rustfmt、Cargo 完整建置、還原快取與同一次開機連跑五次各測量 30 輪。合成 Cargo 專案還原快取後，總時間中位數從 636 ms 降至 408 ms。已加入按專案與授權隔離的選用 Cargo 快取。上述數字來自量測用的合成流程，未包含正式快取的基準驗證成本。正式執行路徑仍使用一次性 VM。
 
 Linux KVM 仍需獨立驗證。執行 VM 測試時，將跳過和通過分開。後續需補測主機與 guest 暫存空間的峰值、閒置資源及跨終端撤權。現有結果無法推論其他 CLI 的相容性或跨平台隔離保證。

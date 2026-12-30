@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 
 use super::{Limits, execute_vm};
 
+mod cache;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
@@ -40,6 +42,8 @@ struct Tool {
     arguments: Arguments,
     #[serde(default)]
     environment: Vec<String>,
+    #[serde(default)]
+    cargo_cache: bool,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -72,6 +76,8 @@ struct Request {
     workspace: BTreeMap<String, Mode>,
     #[serde(default)]
     environment: Vec<String>,
+    #[serde(default)]
+    cargo_cache: bool,
 }
 
 struct App {
@@ -79,6 +85,7 @@ struct App {
     mode: Mode,
     grant: DirWorkspace,
     lang: bool,
+    cargo_cache: bool,
 }
 
 pub struct Profile {
@@ -197,10 +204,20 @@ fn active(config: &Path, root: &Path) -> PathBuf {
     ))
 }
 
+// Serialize the final approval check and cache publication with revocation.
+// Do not hold this lock during guest execution or user interaction.
+fn lock_config(config: &Path) -> Result<File> {
+    let directory = File::open(config)?;
+    directory.lock()?;
+    Ok(directory)
+}
+
 pub fn revoke(config: Option<PathBuf>, project: PathBuf) -> Result<ExitCode> {
     let root = project.canonicalize()?;
     let config = config_path(config, &root)?;
+    let _lock = lock_config(&config)?;
     fs::remove_file(active(&config, &root)).context("no approval to revoke")?;
+    cache::purge(&config, &root)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -287,6 +304,17 @@ impl Profile {
                     .all(|key| key == "LANG" && tool.environment.contains(key)),
                 "{id}: environment not granted"
             );
+            if request.cargo_cache {
+                ensure!(tool.cargo_cache, "{id}: Cargo cache not granted by catalog");
+                ensure!(
+                    tool.entry == "/bin/cargo"
+                        && mode == Mode::Scratch
+                        && tool.workspace != cache::MOUNT,
+                    "{id}: Cargo cache requires /bin/cargo, scratch and a workspace other than {}",
+                    cache::MOUNT
+                );
+                trusted(&mut hash, &root, &tool.rootfs.join("bin/rustc"), false)?;
+            }
             let grant = DirWorkspace::project_child(&directory, &root, &tool.workspace)
                 .with_context(|| {
                     format!("{id}: workspace must be a direct, non-symlink directory")
@@ -299,6 +327,7 @@ impl Profile {
                     mode,
                     grant,
                     lang: !request.environment.is_empty(),
+                    cargo_cache: request.cargo_cache,
                 },
             );
         }
@@ -360,6 +389,11 @@ impl Profile {
                 },
                 if app.lang { "LANG" } else { "none" }
             );
+            if app.cargo_cache {
+                println!(
+                    "  private Cargo target cache: executable guest data, 64 MiB, 1 hour, exact inputs only"
+                );
+            }
         }
         println!("fingerprint {}", self.fingerprint);
         Ok(ExitCode::SUCCESS)
@@ -385,6 +419,7 @@ impl Profile {
         let token = format!("{}-{:032x}", fingerprint, u128::from_ne_bytes(bytes));
         let mut record = tempfile::NamedTempFile::new_in(&self.config)?;
         record.write_all(token.as_bytes())?;
+        let _lock = lock_config(&self.config)?;
         record.persist(active(&self.config, &self.root))?;
         Ok(ExitCode::SUCCESS)
     }
@@ -462,17 +497,26 @@ impl Profile {
         );
         let mut receipt = super::changeset::Receipt::default();
         let tool = app.tool;
+        let mut snapshot = None;
         let workspace = match app.mode {
+            Mode::Scratch if app.cargo_cache => {
+                let input = capos::handlers::vm::Snapshot::capture(
+                    app.grant,
+                    &self.root.join(&tool.workspace),
+                )?;
+                snapshot = Some(input.fingerprint());
+                ReadOnly::scratch(Arc::new(input))
+            }
             Mode::Ro => ReadOnly::wrap(Arc::new(app.grant)),
             Mode::Scratch => ReadOnly::scratch(Arc::new(app.grant)),
             Mode::Review if defer => receipt.capture(
-                self.config,
+                self.config.clone(),
                 self.root.join(&tool.workspace),
                 app.grant,
                 Some(super::changeset::Approval {
-                    project: self.root,
+                    project: self.root.clone(),
                     name: name.to_owned(),
-                    token,
+                    token: token.clone(),
                 }),
             )?,
             Mode::Review => {
@@ -500,6 +544,22 @@ impl Profile {
         }
         argv.push(tool.entry);
         argv.extend(args);
+        let mut grants = vec![(tool.workspace, Handler::Workspace(workspace))];
+        let cache = if let Some(baseline) = snapshot {
+            let cache = cache::Cache::prepare(
+                &self.config,
+                &self.root,
+                name,
+                &token,
+                &baseline,
+                &argv,
+                &limits,
+            )?;
+            cache.attach(&mut argv, &mut grants)?;
+            Some(cache)
+        } else {
+            None
+        };
         let vm = VmExecutor::new(VmConfig {
             helper: self.helper,
             libkrun: self.libkrun,
@@ -510,13 +570,15 @@ impl Profile {
         })
         .export_on_success()
         .with_control_limit(limits.control_mib);
-        let result = execute_vm(
-            &vm,
-            &argv,
-            vec![(tool.workspace, Handler::Workspace(workspace))],
-        );
+        let result = execute_vm(&vm, &argv, grants)?;
         receipt.report();
-        result
+        if result == ExitCode::SUCCESS
+            && let Some(cache) = cache
+            && let Err(e) = cache.publish(&self.config, &self.root, &token)
+        {
+            eprintln!("capos: Cargo cache not saved: {e}");
+        }
+        Ok(result)
     }
 }
 

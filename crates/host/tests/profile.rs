@@ -208,3 +208,33 @@ fn policy_denies_ambiguous_or_broader_requests() {
     symlink("real", f.root.join("src")).unwrap();
     rejected(f.cli().arg("activate").output().unwrap(), "non-symlink");
 }
+
+#[test]
+fn cargo_cache_requires_both_grants_and_pins_the_compiler() {
+    let f = Fixture::new();
+    let project = f.root.join("capos.toml");
+    let policy = f.private.join("catalog.toml");
+    let request = PROJECT.replace("cwd =", "cargo_cache = true\ncwd =");
+    fs::write(&project, &request).unwrap();
+    rejected(f.cli().arg("plan").output().unwrap(), "cache not granted");
+    let catalog = fs::read_to_string(&policy)
+        .unwrap()
+        .replace("arguments =", "cargo_cache = true\narguments =");
+    fs::write(&policy, &catalog).unwrap();
+    fs::write(&project, request.replace("\"ro\"", "\"scratch\"")).unwrap();
+    rejected(f.cli().arg("plan").output().unwrap(), "requires /bin/cargo");
+    let bin = f.private.parent().unwrap().join("image/bin");
+    symlink("/bin/sh", bin.join("cargo")).unwrap();
+    fs::write(bin.join("rustc"), "compiler").unwrap();
+    fs::write(&policy, catalog.replace("/bin/cat", "/bin/cargo")).unwrap();
+    fs::write(&project, PROJECT).unwrap();
+    assert!(!f.ok(&["plan"]).contains("private Cargo target cache"));
+    fs::write(&project, &request).unwrap();
+    rejected(f.cli().arg("plan").output().unwrap(), "scratch");
+    fs::write(&project, request.replace("\"ro\"", "\"scratch\"")).unwrap();
+    assert!(f.ok(&["plan"]).contains("private Cargo target cache"));
+    f.approve();
+    fs::rename(bin.join("rustc"), bin.join("old-rustc")).unwrap();
+    fs::write(bin.join("rustc"), "replacement").unwrap();
+    rejected(f.cli().arg("activate").output().unwrap(), "stale");
+}

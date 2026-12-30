@@ -62,6 +62,7 @@ macos-rustfmt: macos
 macos-cargo: macos
     nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
     target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" sh probes/check-cargo.sh target/debug/capos
+    target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" bash probes/check-cargo-cache.sh
 
 # Exercise a private test registry and a separate offline build VM.
 [macos]
