@@ -1,10 +1,78 @@
 # 在 capOS 裡只開放 Claude Code 推論
 
-`capos claude` 每次啟動一台新的 Linux microVM。預設只提供 Linux 版 Claude Code 和空白的暫存 HOME，不掛載目前目錄、主機的 Claude 設定或登入狀態。加上 `--subscription` 才會提供訂閱登入資料。這項限制只適用於從這個入口啟動的程式。直接在主機執行 `claude` 不受影響。
+`capos claude` 預設每次啟動一台新的 Linux microVM，只提供 Linux 版 Claude Code 和空白的暫存 HOME，不掛載目前目錄、主機的 Claude 設定或登入狀態。加上 `--subscription` 才會提供 VM 訂閱登入資料。Apple Silicon 也可用 `--native` 在 macOS 沙箱內沿用鑰匙圈登入。這項限制只適用於從這個入口啟動的程式。直接在主機執行 `claude` 不受影響。
 
-**只給 VM 可以傳給 Anthropic 的檔案。** 即使封鎖所有其他端點，推論仍會傳送提示、系統指令、工具定義及結果。程式可以把任何讀得到的內容放進這些欄位，也可以另發一個符合格式的推論請求。capOS 無法從格式判斷用途，也無法控制服務端收到資料後如何處理。若資料完全不能外傳，請用[離線執行](general-purpose-execution.md#離線執行)。
+**只開放可以傳給 Anthropic 的檔案。** 即使封鎖所有其他端點，推論仍會傳送提示、系統指令、工具定義及結果。程式可以把任何讀得到的內容放進這些欄位，也可以另發一個符合格式的推論請求。capOS 無法從格式判斷用途，也無法控制服務端收到資料後如何處理。若資料完全不能外傳，請用[離線執行](general-purpose-execution.md#離線執行)。
 
-## 離線驗證
+## macOS 原生模式
+
+在 Apple Silicon 上，`--native` 使用已安裝的 macOS Claude Code 和訂閱登入。先確認 `command -v claude` 指向可信任的官方執行檔。capOS 會搜尋 PATH 中的絕對目錄，也可用 `--binary` 明確指定。此模式不需要 VM 映像，會忽略指向 Linux 版的 `CAPOS_CLAUDE_BIN`。
+
+下列命令會建置 capOS 並執行 `--native --check --max-requests 1`。它會使用臨時 HOME、假登入及本機回應，沒有鑰匙圈權限。預期輸出為 `capos-inference-ok`。
+
+```sh
+nix develop -c just macos-claude-native
+```
+
+以下兩個例子會**實際送出推論**，可能消耗訂閱額度。第二個例子只從本機讀取 LICENSE 作為標準輸入，無需授予整個專案。
+
+```sh
+target/debug/capos claude --native --max-requests 1 -- '只回覆 OK'
+{ printf '%s\n' '請讀以下 LICENSE，用繁體中文解釋第 2(c) 條。'; cat LICENSE; } |
+  target/debug/capos claude --native --pipe --max-requests 1
+```
+
+- 正式執行時，環境只保留登入所需的 HOME、USER 及選填的絕對路徑 `CLAUDE_CONFIG_DIR`。這個路徑可影響 CLI 選用的鑰匙圈項目，不會開放整個設定目錄。請使用登入時的設定。capOS 不匯入主機的 API 金鑰或 `CLAUDE_CODE_OAUTH_TOKEN`，也不提供登入、更新 token 或其他 API。若憑證失效，請在外部自行重新登入。
+- **只使用可信任的執行檔。** 原生模式授權 CLI 使用 macOS SecurityServer、`/usr/bin/security` 及登入鑰匙圈檔案。capOS 無法把鑰匙圈權限限定到單一 Claude 項目。CLI 可讀取部分系統檔案，使用 Nix 安裝的 CLI 時也能讀取及執行 `/nix/store` 內容。如需隔離主機鑰匙圈，請使用下方 VM 模式。
+- `sandbox-exec` 預設拒絕存取，僅開放這次本機代理的 TCP 連接埠。代理以每次重新產生的密碼驗證 CONNECT，套用與 VM 相同的 Messages 規則。代理網址包含該密碼，請勿公開子程序的環境。沙箱啟動失敗時直接停止。
+- 支援單次提示、`--pipe`、`--tty`、`--timeout` 和 `--max-requests`。預設停用工具。`--project PATH` 會複製整個目錄到暫存工作區，包含隱藏檔，並啟用 Read、Glob 和 Grep。退出後丟棄修改。`--review` 和 VM 資源參數只適用於 VM。
+- Apple Silicon 上已用 Claude Code 2.1.355 及現有鑰匙圈登入驗證本機 Messages 回應。若要重跑此測試，請執行 `nix develop -c cargo test -p capos --bin capos keychain_login_reaches_local_messages_only -- --ignored`。此項測試會使用真正的登入資料，但上游固定為本機模擬端點，無法驗證訂閱餘額或計費。
+
+### 開啟原生互動介面
+
+在終端機執行以下命令。加上 `--check` 會使用假登入和本機回應。進入 Claude Code 後送出一則訊息，應該會收到 `capos-inference-ok`。若沒有送出任何合規請求就離開，離線檢查會回報失敗。
+
+```sh
+target/debug/capos claude --native --tty --check
+```
+
+正式使用時移除 `--check`。以下命令會使用鑰匙圈登入，並讓 Claude Code 讀取目前專案的暫存副本。送出訊息可能消耗訂閱額度。
+
+```sh
+target/debug/capos claude --native --tty --project . --exclude-gitignore \
+  --exclude .env --exclude .env.local
+```
+
+- `--tty`（簡寫 `-t`）需要標準輸入及輸出連到同一個終端機，不能和 `--pipe` 一起用。capOS 會將輸入、輸出和視窗大小轉送到獨立的虛擬終端。請只使用可信任的 CLI，因為終端機會解讀它送出的控制序列。
+- 啟動時可能出現 `Trust this folder?`，路徑是此次執行的暫存副本。請確認信任專案內容後再選擇 `Yes, I trust this folder`。每次啟動都會建立新的副本。
+- 用 `/exit` 正常退出。Ctrl-C 交給 Claude Code，Ctrl-] 由 capOS 強制結束工作階段。預設和最長執行時間為 600 秒。`--max-requests` 計算整個工作階段的推論請求，使用工具可能需要多次推論。
+- 互動模式保留相同的網路限制，不開放主機上的對話紀錄或設定目錄寫入權限。可能看到遠端設定被拒絕（403）、跨工作階段通訊停用或無法儲存對話（EPERM）的警告。請勿依賴 `/resume`。若看到登入提示，請退出並在沙箱外確認官方 CLI 的訂閱登入狀態。
+- 原生互動模式的訂閱請求可能包含 `safeguards`。代理只接受單一 `dangerous_tool_use` 項目，檢查 `classifier_context` 的第一層欄位及格式，遮蔽 `user_identity`、`home_dir` 和 Git 錯誤文字，拒絕含分支、狀態或遠端清單的 Git 資訊。工具安全規則、文字來源、暫存工作目錄和平台等資訊仍會隨推論傳送。此處的遮蔽不會清理提示或工具輸出中的相同資訊。
+
+在 Apple Silicon 上以 Claude Code 2.1.355 及現有鑰匙圈登入測試過兩輪本機回應。要自行驗證，請在終端機執行下列測試，於 45 秒內送出一至兩則訊息後用 `/exit` 離開。它使用臨時測試專案和本機合成回應，無法驗證上游是否接受請求。
+
+```sh
+nix develop -c cargo test -p capos --bin capos keychain_tui_reaches_local_messages_only -- --ignored --nocapture
+```
+
+### 載入大型專案
+
+原生模式預設最多複製 2 GiB（2048 MiB）的檔案內容及 100,000 個項目。檔案、目錄和符號連結各算一個項目。檔案大小按內容長度計算，稀疏檔也會按完整長度計入。超出上限時，capOS 會在啟動 Claude Code 前停止，並清理未完成的副本。
+
+若專案已用 `.gitignore` 排除建置產物和相依套件，可加上 `--exclude-gitignore`，再用 `--exclude` 排除敏感檔案。先用 `--check` 在本機試跑。以下路徑請換成你的專案。
+
+```sh
+target/debug/capos claude --native --project /path/to/project \
+  --exclude-gitignore --exclude .env --exclude .env.local --check
+```
+
+- `--exclude-gitignore` 會略過各層的 `.git`，並從 `--project` 指定的目錄開始，逐層套用 `.gitignore`。支援萬用字元、目錄規則和 `!` 例外。已排除的目錄不會再進入。沒有指定此選項時，兩者都照常複製。
+- 規則只依專案內的路徑比對，已被 Git 追蹤的檔案也可能被排除。capOS 不讀取專案外的上層規則、全域 Git 設定或 `.git/info/exclude`。如果遇到符號連結形式的 `.gitignore`、無法解析的規則檔或單檔超過 1 MiB，會停止複製。
+- `--exclude NAME` 優先於 `!` 例外。它在每一層比對完整名稱，區分大小寫，不支援路徑或萬用字元。排除 `.env` 仍會保留 `.env.local`，因此範例分別指定兩者。兩種排除方式都在複製及計算上限前生效。
+
+如果必要檔案仍超出上限，可在同一條命令加上 `--project-mib 8192 --project-entries 300000`，讓這次複製最多使用 8 GiB 的檔案內容和 30 萬個項目。請先確認暫存磁碟有足夠空間。這些參數只適用於 `--native --project`，不會更改推論權限。確認範圍後，把 `--check` 換成 `-- '分析專案架構'` 即可送出正式推論。
+
+## VM 離線驗證
 
 在 repo 根目錄準備與 VM 架構相符的 Linux glibc 執行檔。可用 `CAPOS_CLAUDE_BIN` 指向現有檔案，或明確執行以下安裝命令。安裝腳本會從 npm 官方 registry 下載固定版本 2.1.355，以程式內的 SHA-512 驗證後只取出執行檔，不執行套件安裝腳本。已有對應的 npm 壓縮包時可加上 `--archive /path/to/package.tgz`。
 
@@ -33,7 +101,7 @@ target/debug/capos claude --check
 
 Apple Silicon 實測 2.1.355 的單次命令、管線與互動終端均可取得模擬回應。即使關閉非必要流量，仍觀察到查詢 `/api/claude_code/settings` 和 `/api/claude_code/policy_limits`，兩者皆在主機被拒絕。這也表示不能仰賴遠端設定或組織政策由這些端點下發。訂閱模式的測試使用合成登入資料，互動式 CLI 顯示 `Claude subscription`，收到本機回應，另外兩次輔助或未知類別的請求被拒絕。尚未用正式訂閱或 API 金鑰驗證上游相容性與計費，Linux KVM 亦待實測。
 
-## 使用個人訂閱
+## VM 使用個人訂閱
 
 `--subscription` 讓 VM 裡的原版 Claude Code 使用自己的登入流程發出 Messages 請求。即使主機已設定 `ANTHROPIC_API_KEY`，這個模式也不提供該金鑰。登入失效、額度不足或服務拒絕時不會改走 API Key。實際額度和額外用量計費依帳號設定與上游回覆而定。
 
@@ -52,7 +120,7 @@ target/capos claude --subscription --tty --project ./sample/src
 
 ### macOS 鑰匙圈或沒有登入檔
 
-[官方驗證文件](https://code.claude.com/docs/en/authentication)說明，macOS 通常使用鑰匙圈，因此只指定資料夾可能找不到登入檔。capOS 不讀取鑰匙圈。可在可信任的主機終端執行官方 `claude setup-token`，透過瀏覽器完成授權，再用密鑰管理工具提供 `CLAUDE_CODE_OAUTH_TOKEN`。勿將長效 token 貼到聊天、專案或命令列參數。以下範例在 zsh 的子 shell 內隱藏輸入，退出後不在父 shell 留下環境變數。
+[官方驗證文件](https://code.claude.com/docs/en/authentication)說明，macOS 通常使用鑰匙圈，因此只指定資料夾可能找不到登入檔。如需直接使用鑰匙圈，請參考上方的原生模式。VM 不會掛載鑰匙圈，可在可信任的主機終端執行官方 `claude setup-token`，透過瀏覽器完成授權，再用密鑰管理工具提供 `CLAUDE_CODE_OAUTH_TOKEN`。勿將長效 token 貼到聊天、專案或命令列參數。以下範例在 zsh 的子 shell 內隱藏輸入，退出後不在父 shell 留下環境變數。
 
 ```zsh
 (
@@ -65,7 +133,7 @@ target/capos claude --subscription --tty --project ./sample/src
 
 這個變數優先於檔案登入。要指定另一個目錄的帳號，請先取消該變數。兩條路徑都只經由單次 vsock 1029 傳送登入資料，不將 token 寫入主機暫存檔、VM 啟動腳本或命令列。`--check --subscription` 只使用合成登入檔，不驗證主機上的真實登入。
 
-## API 金鑰與執行選項
+## VM 的 API 金鑰與執行選項
 
 未加 `--subscription` 時，正式推論仍需主機環境中的 `ANTHROPIC_API_KEY`，可能產生 API 費用。請透過主機的密鑰管理工具提供，避免寫入命令列、專案或 guest。
 
@@ -94,7 +162,7 @@ target/capos apply "$id"
 - VM 沒有外部網卡，helper 關閉隱含 vsock。只有迴圈介面上的代理經由 vsock 1024 連到主機。管線或終端另開 1025–1028，僅連到該次執行的標準串流、視窗尺寸和退出狀態。
 - 主機只允許 HTTPS CONNECT 到 `api.anthropic.com:443`，終止 TLS 後逐筆檢查，只接受 `POST /v1/messages` 或 `POST /v1/messages?beta=true`。不跟隨重導，不採用主機 HTTP 代理設定。計算 token、其他路徑、其他查詢參數、任意 TCP 與其他網域都沒有授權。
 - 主機重建 JSON 標頭，移除 Cookie、工作階段標頭與頂層 `metadata`、`diagnostics`。API 金鑰模式使用固定版本與 beta 清單，以主機金鑰替換 guest 認證。訂閱模式只轉送 CLI 原生的 Bearer、API 版本和含 OAuth 功能的 beta 標頭，拒絕混用 API 金鑰。每次最多接受 32 MiB 未壓縮 JSON。未識別的頂層欄位、遠端媒體來源、服務端工具和 MCP 連接設定都會被拒絕。新版本 CLI 可能需要更新允許清單。
-- API 金鑰模式使用 `--bare`。訂閱模式改用 `--safe-mode`、空白設定來源與 `--strict-mcp-config`，停用自動記憶及 CLAUDE.md，並用 `IS_DEMO=1` 隱藏帳戶資訊及跳過首次啟動導覽。兩者皆停用 WebSearch 和 WebFetch，並設定 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` 等選項來減少背景流量。即使程式忽略這些設定，主機仍執行上述檢查。
+- API 金鑰模式使用 `--bare`。訂閱模式改用 `--safe-mode`、空白設定來源與 `--strict-mcp-config`，停用自動記憶及 CLAUDE.md。VM 訂閱模式和原生互動模式另外用 `IS_DEMO=1` 隱藏帳戶資訊及跳過首次啟動導覽。兩者皆停用 WebSearch 和 WebFetch，並設定 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` 等選項來減少背景流量。即使程式忽略這些設定，主機仍執行上述檢查。
 - 訂閱模式請 CLI 加上 gateway 分類提示。主機拒絕明示為 `auxiliary`、重複或未知分類的請求，再移除分類標頭。這些請求不計入 `--max-requests`。缺少分類的請求仍可通過其他檢查。程式可以自行決定標記，因此不能保證擋下所有背景推論。
 - stderr 在執行結束後列出到達推論處理器的請求結果。未獲授權的 CONNECT 在更早的代理層被拒絕，不會列在這份紀錄中。`ok` 表示處理器已回傳 HTTP 回應，上游仍可能回傳錯誤狀態。CLI 自身的輸出可能包含敏感資料。
 

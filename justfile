@@ -75,6 +75,12 @@ macos-npm: macos
 macos-profile: macos
     target/with-vm bash probes/check-profile.sh
 
+# Test the installed macOS client with dummy credentials and no upstream.
+[macos]
+macos-claude-native:
+    cargo build -p capos
+    target/debug/capos claude --native --check --max-requests 1
+
 # Supply CAPOS_CLAUDE_BIN or explicitly stage the Linux CLI with
 # python3 probes/prepare-claude.py. The check serves a local Messages reply.
 [macos]

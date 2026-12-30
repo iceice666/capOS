@@ -11,9 +11,58 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
+/// Process-wide signal guard for a foreground CLI session. A caller polls
+/// for cancellation so it can tear down children and private files first.
+pub struct Interrupts {
+    handlers: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl Interrupts {
+    pub fn install() -> io::Result<Self> {
+        if ACTIVE.swap(true, Ordering::Acquire) {
+            return Err(io::Error::other("signal guard already in use"));
+        }
+        STOP.store(false, Ordering::Relaxed);
+        let mut guard = Self {
+            handlers: Vec::new(),
+        };
+        // SAFETY: the static handler only sets an atomic flag. Each previous
+        // disposition is saved before use and restored on every return.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = stop as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
+                let mut old = std::mem::zeroed();
+                if libc::sigaction(signal, &action, &mut old) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                guard.handlers.push((signal, old));
+            }
+        }
+        Ok(guard)
+    }
+
+    pub fn interrupted(&self) -> bool {
+        STOP.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Interrupts {
+    fn drop(&mut self) {
+        // SAFETY: dispositions were saved by sigaction above.
+        unsafe {
+            for (signal, old) in self.handlers.drain(..).rev() {
+                libc::sigaction(signal, &old, std::ptr::null_mut());
+            }
+        }
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 pub(super) struct Terminal {
     saved: libc::termios,
-    handlers: Vec<(libc::c_int, libc::sigaction)>,
+    interrupts: Interrupts,
     size: Option<(u16, u16)>,
     pending: Vec<u8>,
 }
@@ -34,29 +83,14 @@ impl Terminal {
             }
             saved
         };
-        if ACTIVE.swap(true, Ordering::Acquire) {
-            return Err(io::Error::other("terminal already in use"));
-        }
-        STOP.store(false, Ordering::Relaxed);
-        let mut guard = Self {
+        let guard = Self {
             saved,
-            handlers: Vec::new(),
+            interrupts: Interrupts::install()?,
             size: None,
             pending: Vec::new(),
         };
-        // SAFETY: the static handler only sets an atomic flag. Each previous
-        // disposition is saved before raw mode and restored on every return.
+        // SAFETY: saved is initialized and stdin remains open.
         unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = stop as *const () as libc::sighandler_t;
-            libc::sigemptyset(&mut action.sa_mask);
-            for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
-                let mut old = std::mem::zeroed();
-                if libc::sigaction(signal, &action, &mut old) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                guard.handlers.push((signal, old));
-            }
             let mut raw = saved;
             libc::cfmakeraw(&mut raw);
             if libc::tcsetattr(0, libc::TCSANOW, &raw) != 0 {
@@ -67,7 +101,7 @@ impl Terminal {
     }
 
     pub fn update(&mut self, socket: Option<&mut UnixStream>) -> io::Result<()> {
-        if STOP.load(Ordering::Relaxed) {
+        if self.interrupts.interrupted() {
             return Err(io::Error::other("terminal session interrupted"));
         }
         let Some(socket) = socket else { return Ok(()) };
@@ -101,17 +135,13 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // SAFETY: saved termios and handlers came from the matching libc calls.
+        // SAFETY: saved termios came from the matching libc calls.
         unsafe {
             // Do not wait for a disconnected or stalled reader to drain output.
             // Restoring canonical mode on Darwin sets PENDIN. Flush after
             // restoring so guest keystrokes cannot be reprocessed by the shell.
             libc::tcsetattr(0, libc::TCSANOW, &self.saved);
             libc::tcflush(0, libc::TCIFLUSH);
-            for (signal, old) in self.handlers.drain(..).rev() {
-                libc::sigaction(signal, &old, std::ptr::null_mut());
-            }
         }
-        ACTIVE.store(false, Ordering::Release);
     }
 }

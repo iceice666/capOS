@@ -44,8 +44,11 @@ use crate::vm_helper::HelperMount;
 mod pipe;
 mod reviewed;
 mod stage;
+#[cfg(target_os = "macos")]
+pub use stage::WorkspaceCopy;
 mod terminal;
 pub use reviewed::{Snapshot, reviewed_grant, reviewed_workspace};
+pub use terminal::Interrupts;
 
 /// Most bytes of stdout or of stderr returned to the caller.
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;

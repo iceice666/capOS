@@ -21,6 +21,7 @@ const MAX_REQUEST: u64 = 32 * 1024 * 1024;
 pub struct ClaudeInference {
     upstream: Upstream,
     subscription: bool,
+    native_tui: bool,
     remaining: Option<Arc<AtomicU32>>,
 }
 
@@ -41,6 +42,7 @@ impl ClaudeInference {
         let destination = Credentialed::wrap(Self::messages_api()?, credential)?;
         Ok(Self {
             subscription: false,
+            native_tui: false,
             remaining: None,
             upstream: Upstream::Anthropic(destination),
         })
@@ -51,6 +53,7 @@ impl ClaudeInference {
     pub fn subscription() -> Result<Self, String> {
         Ok(Self {
             subscription: true,
+            native_tui: false,
             remaining: None,
             upstream: Upstream::Anthropic(Self::messages_api()?),
         })
@@ -60,6 +63,7 @@ impl ClaudeInference {
     pub fn check() -> Self {
         Self {
             subscription: false,
+            native_tui: false,
             remaining: None,
             upstream: Upstream::Check(Arc::new(AtomicBool::new(false))),
         }
@@ -71,6 +75,13 @@ impl ClaudeInference {
             subscription: true,
             ..Self::check()
         }
+    }
+
+    /// Accept the interactive subscription client's tool safety context
+    /// only after checking its format and redacting local account details.
+    pub fn with_native_tui(mut self) -> Self {
+        self.native_tui = self.subscription;
+        self
     }
 
     /// All connections and narrower grants share this run's budget.
@@ -133,7 +144,7 @@ impl Destination for ClaudeInference {
         } else {
             (inference_headers(headers), None)
         };
-        let request = inference_body(body)?;
+        let request = inference_body(body, self.native_tui)?;
         // Charge before dispatch. Even a failed upstream operation may
         // already have transmitted the prompt. Never refund a retry.
         if let Some(remaining) = &self.remaining {
@@ -289,7 +300,83 @@ fn subscription_headers(headers: &[(String, String)]) -> Outcome<(Headers, Crede
     ))
 }
 
-fn inference_body(body: Body<'_>) -> Outcome<Value> {
+// The interactive client sends tool-safety information inline. Preserve
+// classifier decisions, rules and provenance. Never forward the OS account,
+// home directory or a populated Git inventory through this field.
+fn redact_tool_context(safeguards: &mut Value) -> Outcome<()> {
+    let denied = || Error::Denied("unsupported Messages safeguards".into());
+    let [guard] = safeguards.as_array_mut().ok_or_else(denied)?.as_mut_slice() else {
+        return Err(denied());
+    };
+    if guard["type"] != "dangerous_tool_use" || guard.as_object().is_none_or(|g| g.len() != 2) {
+        return Err(denied());
+    }
+    let ctx = guard
+        .get_mut("classifier_context")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(denied)?;
+    if !ctx.get("v").is_some_and(Value::is_u64) {
+        return Err(denied());
+    }
+    for (name, value) in ctx.iter_mut() {
+        let valid = match name.as_str() {
+            "user_identity" | "home_dir" if value.is_string() => {
+                *value = json!(if name == "home_dir" {
+                    "/home/redacted"
+                } else {
+                    "redacted"
+                });
+                true
+            }
+            "git_state" if value.is_object() => {
+                // The native sandbox has no Git grant. Reject any actual
+                // repository data and replace free-form error diagnostics.
+                let visibility =
+                    json!({"origin":null,"push_remote":null,"remotes":[],"visibility_cache":[]});
+                if !value["error"].is_string()
+                    || !value["cwd"].is_string()
+                    || value["visibility"] != visibility
+                    || !["branch", "default_branch", "root", "status"]
+                        .iter()
+                        .all(|k| value[*k].is_null())
+                {
+                    return Err(denied());
+                }
+                *value = json!({"branch":null,"default_branch":null,"root":null,"status":null,
+                    "cwd":value["cwd"],"visibility":visibility,"error":"Git unavailable"});
+                true
+            }
+            "artifact_consent_holdback"
+            | "case_insensitive_paths"
+            | "classify_all_shell"
+            | "is_remote_mode"
+            | "restricted" => value.is_boolean(),
+            "auto_mode"
+            | "classifier_facts"
+            | "rule_roots"
+            | "rules"
+            | "text_provenance"
+            | "trusted_directories" => value.is_object(),
+            "permission_mode" | "platform" | "live_cwd" => value.is_string(),
+            "system_reminders" => value.as_array().is_some_and(|items| {
+                items.iter().all(|item| {
+                    item.as_object().is_some_and(|o| o.len() == 2)
+                        && item["id"].is_string()
+                        && item["provenance"].is_string()
+                })
+            }),
+            "refused_calls" => value.is_array(),
+            "v" => true,
+            _ => false,
+        };
+        if !valid {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
+fn inference_body(body: Body<'_>, native_tui: bool) -> Outcome<Value> {
     let too_large = || Error::Denied("Messages request exceeds 32 MiB or is incomplete".into());
     if body.length().is_some_and(|n| n > MAX_REQUEST) {
         return Err(too_large());
@@ -305,7 +392,11 @@ fn inference_body(body: Body<'_>) -> Outcome<Value> {
     fields.remove("diagnostics");
     // New server features require an explicit decision. For example, an MCP
     // server or a container could send data elsewhere on the caller's behalf.
-    for field in fields.keys() {
+    for (field, value) in fields.iter_mut() {
+        if native_tui && field == "safeguards" {
+            redact_tool_context(value)?;
+            continue;
+        }
         if !matches!(
             field.as_str(),
             "model"
@@ -712,12 +803,66 @@ mod tests {
         });
         (
             ClaudeInference {
+                native_tui: false,
                 remaining: None,
                 subscription,
                 upstream: Upstream::Anthropic(destination),
             },
             worker,
         )
+    }
+
+    #[test]
+    fn native_tui_keeps_tool_safety_rules_without_sending_account_or_git_details() {
+        let (route, worker) =
+            local_endpoint("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", true);
+        let mut request = prompt();
+        request["safeguards"] = json!([{
+            "type":"dangerous_tool_use",
+            "classifier_context":{
+                "v":1, "user_identity":"private-login", "home_dir":"/Users/private-login",
+                "system_reminders":[{"id":"message","provenance":"local"}],
+                "restricted":true, "rules":{"deny":[{"rule":"WebFetch","source":"cli"}]},
+                "git_state":{"cwd":"/tmp/work","error":"private-diagnostics",
+                    "visibility":{"origin":null,"push_remote":null,"remotes":[],"visibility_cache":[]}}
+            }
+        }]);
+        let send = |route: &ClaudeInference, body: &Value| {
+            let data = serde_json::to_vec(body).unwrap();
+            route.request("POST", MESSAGES, &signed_in(), Body::from_slice(&data))
+        };
+        assert!(send(&ClaudeInference::check_subscription(), &request).is_err());
+        let route = route.with_native_tui().with_request_limit(1);
+        for (pointer, bad) in [
+            ("/type", json!("unknown")),
+            ("/classifier_context/user_identity", json!({})),
+            (
+                "/classifier_context/system_reminders",
+                json!([{"text":"private"}]),
+            ),
+            ("/classifier_context/git_state", json!({"branch":"private"})),
+            (
+                "/classifier_context/git_state/visibility/origin",
+                json!("private"),
+            ),
+        ] {
+            let mut changed = request.clone();
+            *changed["safeguards"][0].pointer_mut(pointer).unwrap() = bad;
+            assert!(send(&route, &changed).is_err());
+        }
+        let mut changed = request.clone();
+        changed["safeguards"][0]["classifier_context"]["unexpected"] = json!("private");
+        assert!(send(&route, &changed).is_err());
+        send(&route, &request).unwrap();
+        let (_, sent) = worker.join().unwrap();
+        assert!(!sent.to_string().contains("private"));
+        let guard = &sent["safeguards"][0];
+        assert_eq!(guard["type"], "dangerous_tool_use");
+        assert_eq!(guard["classifier_context"]["restricted"], true);
+        assert_eq!(
+            guard["classifier_context"]["rules"],
+            request["safeguards"][0]["classifier_context"]["rules"]
+        );
     }
 
     #[test]

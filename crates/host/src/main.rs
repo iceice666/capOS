@@ -98,7 +98,7 @@ enum Command {
     },
     /// Fetch locked dependencies from one HTTPS registry, then build in a fresh offline VM.
     NpmBuild(npm::Options),
-    /// Run Claude Code in a fresh VM with only Anthropic Messages inference.
+    /// Run Claude Code with only Anthropic Messages inference (VM by default).
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Claude(claude::Options),
     /// Preview a saved change set against its original workspace.
@@ -201,7 +201,7 @@ struct Streams {
     /// Stream stdin, stdout and stderr directly. Requires non-terminal stdin.
     #[arg(long, conflicts_with = "review")]
     pipe: bool,
-    /// Run on a guest terminal. Ctrl-C goes to the guest, Ctrl-] stops the VM.
+    /// Run interactively. Ctrl-C goes to the program, Ctrl-] stops the session.
     #[arg(short = 't', long, conflicts_with_all = ["pipe", "review"])]
     tty: bool,
 }

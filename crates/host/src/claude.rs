@@ -14,18 +14,35 @@ use capos::handlers::fs::{DirWorkspace, ReadOnly};
 use capos::handlers::net::ClaudeInference;
 
 mod login;
+#[cfg(target_os = "macos")]
+mod native;
 use login::Login;
 
 use super::{Limits, Streams, changeset, execute_vm, profile, vm_executor_with_rootfs};
 
 #[derive(clap::Args)]
 pub struct Options {
-    /// Linux Claude Code executable for the guest CPU (or CAPOS_CLAUDE_BIN).
+    /// Use installed macOS Claude Code with Keychain subscription login.
+    #[arg(long, conflicts_with_all = ["review", "cpus", "ram_mib", "control_mib"])]
+    native: bool,
+    /// Linux guest binary (or CAPOS_CLAUDE_BIN). With --native, trusted host CLI (default PATH).
     #[arg(long)]
     binary: Option<PathBuf>,
-    /// Expose this whole directory to inference. Discard guest changes.
+    /// Expose a copy of this directory to inference. Discard changes.
     #[arg(long, conflicts_with = "review")]
     project: Option<PathBuf>,
+    /// Skip an exact file or directory name at any depth in a native project. Repeatable.
+    #[arg(long, requires_all = ["native", "project"], value_name = "NAME", value_parser = exclude_name)]
+    exclude: Vec<String>,
+    /// Apply project .gitignore files and skip .git at every depth in a native project.
+    #[arg(long, requires_all = ["native", "project"])]
+    exclude_gitignore: bool,
+    /// Native project copy limit in MiB (default 2048).
+    #[arg(long, requires_all = ["native", "project"], value_parser = clap::value_parser!(u32).range(1..))]
+    project_mib: Option<u32>,
+    /// Native project file, directory and symlink count limit (default 100000).
+    #[arg(long, requires_all = ["native", "project"], value_parser = clap::value_parser!(u32).range(1..))]
+    project_entries: Option<u32>,
     /// Expose this directory and save a change set on success for diff/apply.
     #[arg(long, value_name = "PATH")]
     review: Option<PathBuf>,
@@ -36,7 +53,7 @@ pub struct Options {
     /// Answer inference locally with a synthetic response. No key or upstream.
     #[arg(long)]
     check: bool,
-    /// Limit valid Messages attempts per VM, including retries and background calls.
+    /// Limit valid Messages attempts per run, including retries and background calls.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     max_requests: Option<u32>,
     #[command(flatten)]
@@ -46,6 +63,13 @@ pub struct Options {
     /// Claude Code arguments. capOS adds --print unless --tty is used.
     #[arg(last = true, value_name = "ARG")]
     argv: Vec<String>,
+}
+
+fn exclude_name(name: &str) -> Result<String, String> {
+    if matches!(name, "" | "." | "..") || name.contains(['/', '*', '?', '[', ']']) {
+        return Err("expected an exact file or directory name without paths or globs".into());
+    }
+    Ok(name.to_owned())
 }
 
 // Never grant the directory the binary came from. It may contain credentials,
@@ -100,10 +124,12 @@ const LAUNCH: &str = r#"
 "#;
 
 pub fn run(config: Option<PathBuf>, options: Options) -> Result<ExitCode> {
+    #[cfg(not(target_os = "macos"))]
+    ensure!(!options.native, "--native requires macOS");
     if options.check {
         eprintln!("capos: offline Claude check (synthetic Messages response)");
     }
-    let mut route = match (options.subscription, options.check) {
+    let mut route = match (options.native || options.subscription, options.check) {
         (true, true) => ClaudeInference::check_subscription(),
         (true, false) => ClaudeInference::subscription().map_err(|e| anyhow!(e))?,
         (false, true) => ClaudeInference::check(),
@@ -115,19 +141,59 @@ pub fn run(config: Option<PathBuf>, options: Options) -> Result<ExitCode> {
             ClaudeInference::new(key).map_err(|e| anyhow!(e))?
         }
     };
+    if options.native && options.streams.tty {
+        route = route.with_native_tui();
+    }
     if let Some(limit) = options.max_requests {
         route = route.with_request_limit(limit);
     }
     let route = Arc::new(route);
-    let binary = options
-        .binary
-        .or_else(|| std::env::var_os("CAPOS_CLAUDE_BIN").map(PathBuf::from))
-        .context("pass --binary or set CAPOS_CLAUDE_BIN to a Linux Claude Code binary")?;
     let tty = options.streams.tty;
     ensure!(
         options.check || tty || options.streams.pipe || !options.argv.is_empty(),
         "pass a prompt after -- or use --pipe or --tty"
     );
+    let mut args = Vec::new();
+    if !tty {
+        args.push("--print".into());
+    }
+    if options.check && options.argv.is_empty() && !tty && !options.streams.pipe {
+        args.push("Reply with capos-inference-ok".into());
+    }
+    args.extend(options.argv.iter().cloned());
+    if !options.check {
+        eprintln!(
+            "capos: POST https://api.anthropic.com/v1/messages only. Inference may transmit any data Claude Code can read."
+        );
+    }
+    let check = options.check;
+    let status = if options.native {
+        #[cfg(target_os = "macos")]
+        {
+            native::run(options, route.clone(), &args)?
+        }
+        #[cfg(not(target_os = "macos"))]
+        unreachable!()
+    } else {
+        run_vm(config, options, route.clone(), args)?
+    };
+    ensure!(
+        !check || status != ExitCode::SUCCESS || route.checked(),
+        "no valid Messages request reached the offline check"
+    );
+    Ok(status)
+}
+
+fn run_vm(
+    config: Option<PathBuf>,
+    options: Options,
+    route: Arc<ClaudeInference>,
+    args: Vec<String>,
+) -> Result<ExitCode> {
+    let binary = options
+        .binary
+        .or_else(|| std::env::var_os("CAPOS_CLAUDE_BIN").map(PathBuf::from))
+        .context("pass --binary or set CAPOS_CLAUDE_BIN to a Linux Claude Code binary")?;
     let rootfs = std::env::var_os("CAPOS_CLAUDE_ROOTFS").map(PathBuf::from);
     let project = options
         .project
@@ -169,27 +235,11 @@ pub fn run(config: Option<PathBuf>, options: Options) -> Result<ExitCode> {
         grants.push(("project".into(), Handler::Workspace(workspace)));
     }
     let mut argv = vec!["sh".into(), "-ec".into(), LAUNCH.into(), mode.into()];
-    if !tty {
-        argv.push("--print".into());
-    }
-    if options.check && options.argv.is_empty() && !tty {
-        argv.push("Reply with capos-inference-ok".into());
-    }
-    argv.extend(options.argv);
-    if !options.check {
-        eprintln!(
-            "capos: POST https://api.anthropic.com/v1/messages only. Inference may transmit any guest-readable data."
-        );
-    }
+    argv.extend(args);
     if options.subscription && !options.check {
         eprintln!("capos: subscription access token visible to the VM. No API key fallback.");
     }
     let result = execute_vm(&executor, &argv, grants);
     receipt.report();
-    let status = result?;
-    ensure!(
-        !options.check || status != ExitCode::SUCCESS || route.checked(),
-        "no valid Messages request reached the offline check"
-    );
-    Ok(status)
+    result
 }

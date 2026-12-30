@@ -22,6 +22,7 @@
 //! protocol, so there is no WebSocket.
 
 use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,8 @@ use std::sync::{Arc, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose,
@@ -51,6 +54,18 @@ const IDLE: Duration = Duration::from_secs(120);
 /// A running proxy. It stops when this value is dropped.
 pub struct Proxy {
     socket: PathBuf,
+    server: Server,
+}
+
+/// A proxy for a local client. The URL contains an ephemeral credential.
+/// Keep it out of command arguments, logs and debug representations.
+pub struct LoopbackProxy {
+    address: SocketAddr,
+    url: String,
+    server: Server,
+}
+
+struct Server {
     authority_pem: String,
     stop: Arc<AtomicBool>,
     accepting: Option<JoinHandle<()>>,
@@ -63,55 +78,55 @@ impl Proxy {
         directory: &Path,
         destinations: Vec<Arc<dyn Destination>>,
     ) -> Result<Self, String> {
-        let authority = Authority::new()?;
-        let authority_pem = authority.pem.clone();
         let socket = directory.join("proxy.sock");
+        let authority = Authority::new()?;
         let listener = UnixListener::bind(&socket)
             .map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let service = Arc::new(Service {
-            destinations,
+        let server = Server::start(
             authority,
-            stopping: stop.clone(),
-        });
-        let stopping = stop.clone();
-        let accepting = std::thread::spawn(move || {
-            let mut active: Vec<Weak<UnixStream>> = Vec::new();
-            // Each worker holds a sender until it exits. Disconnection
-            // signals that even workers serving upstream requests are done.
-            let (running, done) = mpsc::channel::<()>();
-            for stream in listener.incoming() {
-                if stopping.load(Ordering::SeqCst) {
-                    break;
-                }
-                match stream {
-                    Ok(stream) => {
-                        let service = service.clone();
-                        active.retain(|socket| socket.strong_count() > 0);
-                        let stream = Arc::new(stream);
-                        active.push(Arc::downgrade(&stream));
-                        let worker = running.clone();
-                        std::thread::spawn(move || {
-                            service.serve(&stream);
-                            drop(worker);
-                        });
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
-                }
-            }
-            for stream in active.iter().filter_map(Weak::upgrade) {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
-            drop(running);
-            // A synchronous destination can be waiting for a remote peer
-            // or human approval. Bound the wait across all workers.
-            let _ = done.recv_timeout(Duration::from_secs(2));
-        });
-        Ok(Self {
-            socket,
-            authority_pem,
-            stop,
-            accepting: Some(accepting),
+            destinations,
+            None,
+            move || listener.accept().map(|(stream, _)| stream),
+            |stream: &UnixStream| {
+                let _ = stream.set_read_timeout(Some(IDLE));
+                let _ = stream.set_write_timeout(Some(IDLE));
+            },
+            |stream| stream.shutdown(Shutdown::Both),
+        );
+        Ok(Self { socket, server })
+    }
+
+    /// Bind a per-run loopback port. Authenticate each CONNECT before
+    /// touching a destination or minting a certificate, even for localhost.
+    pub fn start_loopback(
+        destinations: Vec<Arc<dyn Destination>>,
+    ) -> Result<LoopbackProxy, String> {
+        let authority = Authority::new()?;
+        let mut random = [0u8; 32];
+        getrandom::fill(&mut random)
+            .map_err(|_| "cannot generate local proxy password".to_string())?;
+        let credentials = format!("capos:{}", URL_SAFE_NO_PAD.encode(random));
+        let auth = STANDARD.encode(&credentials);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| format!("cannot listen on loopback: {e}"))?;
+        let address = listener
+            .local_addr()
+            .map_err(|e| format!("cannot obtain local proxy address: {e}"))?;
+        let server = Server::start(
+            authority,
+            destinations,
+            Some(auth),
+            move || listener.accept().map(|(stream, _)| stream),
+            |stream: &TcpStream| {
+                let _ = stream.set_read_timeout(Some(IDLE));
+                let _ = stream.set_write_timeout(Some(IDLE));
+            },
+            |stream| stream.shutdown(Shutdown::Both),
+        );
+        Ok(LoopbackProxy {
+            address,
+            url: format!("http://{credentials}@{address}"),
+            server,
         })
     }
 
@@ -122,19 +137,115 @@ impl Proxy {
 
     /// The certificate a client must trust to speak TLS through this proxy.
     pub fn authority_pem(&self) -> &str {
-        &self.authority_pem
+        &self.server.authority_pem
+    }
+}
+
+impl LoopbackProxy {
+    pub fn port(&self) -> u16 {
+        self.address.port()
+    }
+
+    /// A secret URL for the client's HTTPS_PROXY environment variable.
+    pub fn proxy_url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn authority_pem(&self) -> &str {
+        &self.server.authority_pem
+    }
+}
+
+impl Server {
+    fn start<S: Send + Sync + 'static>(
+        authority: Authority,
+        destinations: Vec<Arc<dyn Destination>>,
+        auth: Option<String>,
+        accept: impl Fn() -> io::Result<S> + Send + 'static,
+        configure: fn(&S),
+        shutdown: fn(&S) -> io::Result<()>,
+    ) -> Self
+    where
+        for<'a> &'a S: Read + Write,
+    {
+        let authority_pem = authority.pem.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let service = Arc::new(Service {
+            destinations,
+            authority,
+            auth,
+            stopping: stop.clone(),
+        });
+        let stopping = stop.clone();
+        let accepting = std::thread::spawn(move || {
+            let mut active: Vec<Weak<S>> = Vec::new();
+            // Each worker holds a sender until it exits. Disconnection
+            // signals that even workers serving upstream requests are done.
+            let (running, done) = mpsc::channel::<()>();
+            loop {
+                let stream = accept();
+                if stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                match stream {
+                    Ok(stream) => {
+                        let service = service.clone();
+                        active.retain(|socket| socket.strong_count() > 0);
+                        // Bound worker creation even before a local client authenticates.
+                        if service.auth.is_some() && active.len() >= 64 {
+                            continue;
+                        }
+                        let stream = Arc::new(stream);
+                        active.push(Arc::downgrade(&stream));
+                        let worker = running.clone();
+                        std::thread::spawn(move || {
+                            configure(&stream);
+                            service.serve(stream.as_ref());
+                            drop(worker);
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            for stream in active.iter().filter_map(Weak::upgrade) {
+                let _ = shutdown(&stream);
+            }
+            drop(running);
+            // A synchronous destination can be waiting for a remote peer
+            // or human approval. Bound the wait across all workers.
+            let _ = done.recv_timeout(Duration::from_secs(2));
+        });
+        Self {
+            authority_pem,
+            stop,
+            accepting: Some(accepting),
+        }
+    }
+
+    fn stop(&mut self, wake: impl FnOnce()) {
+        self.stop.store(true, Ordering::SeqCst);
+        // One more connection wakes the thread that waits in `accept`.
+        wake();
+        if let Some(accepting) = self.accepting.take() {
+            let _ = accepting.join();
+        }
     }
 }
 
 impl Drop for Proxy {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // One more connection wakes the thread that waits in `accept`.
-        let _ = UnixStream::connect(&self.socket);
-        if let Some(accepting) = self.accepting.take() {
-            let _ = accepting.join();
-        }
+        self.server.stop(|| {
+            let _ = UnixStream::connect(&self.socket);
+        });
         let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+impl Drop for LoopbackProxy {
+    fn drop(&mut self) {
+        self.server.stop(|| {
+            let _ = TcpStream::connect(self.address);
+        });
     }
 }
 
@@ -195,13 +306,12 @@ impl Authority {
 struct Service {
     destinations: Vec<Arc<dyn Destination>>,
     authority: Authority,
+    auth: Option<String>,
     stopping: Arc<AtomicBool>,
 }
 
 impl Service {
-    fn serve(&self, stream: &UnixStream) {
-        let _ = stream.set_read_timeout(Some(IDLE));
-        let _ = stream.set_write_timeout(Some(IDLE));
+    fn serve<S: Read + Write>(&self, stream: S) {
         let mut connection = Connection::new(stream);
         // Errors here are the client's: it went away or sent something that
         // is not HTTP. There is nobody to report them to.
@@ -210,11 +320,20 @@ impl Service {
 
     /// Serves a connection that has not started TLS: requests for `http://`
     /// URLs, or one `CONNECT`.
-    fn serve_plain(&self, connection: &mut Connection<&UnixStream>) -> io::Result<()> {
+    fn serve_plain<S: Read + Write>(&self, connection: &mut Connection<S>) -> io::Result<()> {
         loop {
             let Some(mut head) = connection.read_head_or_refuse()? else {
                 return Ok(());
             };
+            if let Some(expected) = &self.auth {
+                if !head.authorized(expected) {
+                    return connection.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"capOS\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                }
+                if head.method != "CONNECT" {
+                    return connection
+                        .refuse(403, "the local proxy accepts only HTTPS via CONNECT");
+                }
+            }
             if head.method.eq_ignore_ascii_case("CONNECT") {
                 return self.serve_tunnel(connection, &head);
             }
@@ -230,9 +349,9 @@ impl Service {
     }
 
     /// Answers a `CONNECT`, then serves the requests inside its TLS session.
-    fn serve_tunnel(
+    fn serve_tunnel<S: Read + Write>(
         &self,
-        connection: &mut Connection<&UnixStream>,
+        connection: &mut Connection<S>,
         head: &Head,
     ) -> io::Result<()> {
         let (origin, host) = match tunnel_origin(&head.target) {
@@ -252,9 +371,13 @@ impl Service {
         let session = ServerConnection::new(config).map_err(io::Error::other)?;
         let mut tunnel = Connection::new(StreamOwned::new(session, connection));
         loop {
-            let Some(head) = tunnel.read_head_or_refuse()? else {
+            let Some(mut head) = tunnel.read_head_or_refuse()? else {
                 return Ok(());
             };
+            if self.auth.is_some() {
+                head.headers
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case("proxy-authorization"));
+            }
             if !self.exchange(&mut tunnel, &origin, &head)? {
                 return Ok(());
             }
@@ -390,6 +513,16 @@ struct Head {
 }
 
 impl Head {
+    fn authorized(&self, expected: &str) -> bool {
+        let mut values = self.values("proxy-authorization");
+        let Some((scheme, credentials)) = values.next().and_then(|value| value.split_once(' '))
+        else {
+            return false;
+        };
+        values.next().is_none()
+            && scheme.eq_ignore_ascii_case("basic")
+            && credentials.as_bytes() == expected.as_bytes()
+    }
     fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
         self.headers
             .iter()
@@ -795,7 +928,131 @@ impl<S: Write> Write for Connection<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
+
+    use crate::handlers::net::ClaudeInference;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+
     use super::*;
+
+    fn offline_proxy() -> LoopbackProxy {
+        Proxy::start_loopback(vec![Arc::new(ClaudeInference::check())]).unwrap()
+    }
+
+    fn basic(proxy: &LoopbackProxy) -> String {
+        let url = proxy.proxy_url().strip_prefix("http://").unwrap();
+        let (pair, address) = url.split_once('@').unwrap();
+        assert_eq!(address, format!("127.0.0.1:{}", proxy.port()));
+        format!("Proxy-Authorization: Basic {}\r\n", STANDARD.encode(pair))
+    }
+
+    fn open(proxy: &LoopbackProxy, request: &str, authorization: &str) -> (TcpStream, String) {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(stream, "{request} HTTP/1.1\r\n{authorization}\r\n").unwrap();
+        let mut head = String::new();
+        let mut reader = BufReader::new(&stream);
+        while !head.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut head).unwrap() > 0);
+        }
+        (stream, head)
+    }
+
+    #[test]
+    fn loopback_requires_one_run_specific_credential_before_consulting_destinations() {
+        let first = offline_proxy();
+        let proxy = offline_proxy();
+        let auth = basic(&proxy);
+        let connect = "CONNECT api.anthropic.com:443";
+        for invalid in [
+            String::new(),
+            "Authorization: Basic invalid\r\n".into(),
+            "Proxy-Authorization: Basic invalid\r\n".into(),
+            basic(&first),
+            format!("{auth}{auth}"),
+            auth.replace("Basic ", "Bearer "),
+        ] {
+            let (_, head) = open(&proxy, connect, &invalid);
+            assert!(head.starts_with("HTTP/1.1 407 "));
+            assert!(head.contains("Proxy-Authenticate: Basic "));
+            assert!(!head.contains(&auth));
+        }
+        for request in [
+            "CONNECT example.invalid:443",
+            "GET http://api.anthropic.com/v1/messages",
+        ] {
+            assert!(open(&proxy, request, &auth).1.starts_with("HTTP/1.1 403 "));
+        }
+    }
+
+    #[test]
+    fn loopback_serves_messages_through_the_same_tls_policy_and_closes_on_drop() {
+        let proxy = offline_proxy();
+        assert_eq!(proxy.address.ip(), Ipv4Addr::LOCALHOST);
+        let address = proxy.address;
+        let (stream, head) = open(&proxy, "CONNECT api.anthropic.com:443", &basic(&proxy));
+        assert!(head.starts_with("HTTP/1.1 200 "));
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(proxy.authority_pem().as_bytes()).unwrap())
+            .unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let session = rustls::ClientConnection::new(
+            Arc::new(config),
+            ServerName::try_from("api.anthropic.com").unwrap(),
+        )
+        .unwrap();
+        let mut tls = StreamOwned::new(session, stream);
+        let prompt = r#"{"model":"offline","messages":[{"role":"user","content":"hello"}]}"#;
+        write!(tls, "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{prompt}", prompt.len()).unwrap();
+        tls.flush().unwrap();
+        let mut bytes = Vec::new();
+        // Closing the underlying TCP stream may omit TLS close_notify.
+        let mut reader = BufReader::new(tls);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut head).unwrap() > 0);
+        }
+        assert!(head.starts_with("HTTP/1.1 200 "));
+        let length: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        reader
+            .by_ref()
+            .take(length as u64)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .contains("capos-inference-ok")
+        );
+        let mut idle = TcpStream::connect(address).unwrap();
+        idle.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        drop(proxy);
+        assert!(TcpStream::connect(address).is_err());
+        match idle.read(&mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ) => {}
+            result => panic!("idle loopback worker still active after drop: {result:?}"),
+        }
+    }
 
     #[test]
     fn a_tunnel_names_an_https_origin() {

@@ -2,8 +2,8 @@
 //! the grant into a fresh sibling of control, never following source links.
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, CString, OsString};
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -12,6 +12,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use cap_std::fs::Dir;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 #[derive(PartialEq)]
 pub(super) enum Node {
@@ -22,38 +23,126 @@ pub(super) enum Node {
 
 pub(super) type Tree = BTreeMap<PathBuf, Node>;
 
+/// Policy for a disposable copy. VM mounts and reviewed snapshots always
+/// use the unfiltered defaults, including when revalidating a change set.
+pub struct WorkspaceCopy {
+    pub max_entries: usize,
+    pub max_bytes: u64,
+    pub exclude: BTreeSet<OsString>,
+    pub exclude_gitignore: bool,
+}
+
+impl Default for WorkspaceCopy {
+    fn default() -> Self {
+        Self {
+            max_entries: 100_000,
+            max_bytes: 2 * 1024 * 1024 * 1024,
+            exclude: BTreeSet::new(),
+            exclude_gitignore: false,
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn copy(grant: &OwnedFd, target: &Path) -> io::Result<()> {
-    walk(grant, Some(target), None)
+    WorkspaceCopy::default().stage(grant, target)
 }
 
 // Capture the exact bytes copied for review. On revalidation, read the
 // grant again without creating another copy.
 pub(super) fn inspect(grant: &OwnedFd, target: Option<&Path>) -> io::Result<Tree> {
     let mut tree = Tree::new();
-    walk(grant, target, Some(&mut tree))?;
+    WorkspaceCopy::default().walk(grant, target, Some(&mut tree))?;
     Ok(tree)
 }
 
-fn walk(grant: &OwnedFd, target: Option<&Path>, tree: Option<&mut Tree>) -> io::Result<()> {
-    let source = Dir::from_std_file(grant.try_clone()?.into());
-    let mut budget = Budget {
-        entries: 100_000,
-        bytes: 2 * 1024 * 1024 * 1024,
-        target,
-        tree,
-    };
-    budget.directory(&source, Path::new(""), 128)
+impl WorkspaceCopy {
+    /// Copy an open workspace into a fresh directory without following links.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn stage(&self, grant: &OwnedFd, target: &Path) -> io::Result<()> {
+        self.walk(grant, Some(target), None)
+    }
+
+    fn walk(
+        &self,
+        grant: &OwnedFd,
+        target: Option<&Path>,
+        tree: Option<&mut Tree>,
+    ) -> io::Result<()> {
+        let source = Dir::from_std_file(grant.try_clone()?.into());
+        let mut budget = Budget {
+            entries: self.max_entries,
+            bytes: self.max_bytes,
+            policy: self,
+            rules: Vec::new(),
+            target,
+            tree,
+        };
+        budget.directory(&source, Path::new(""), 128)
+    }
 }
 
 struct Budget<'a> {
+    policy: &'a WorkspaceCopy,
+    rules: Vec<Gitignore>,
     target: Option<&'a Path>,
     tree: Option<&'a mut Tree>,
     entries: usize,
     bytes: u64,
 }
 
+// Both project files and rules must come from the open directory grant.
+// Callers supply one directory entry, never a user-provided path.
+fn open_entry(source: &Dir, name: &CStr) -> io::Result<File> {
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: source and the terminated name live through openat.
+    let fd = unsafe { libc::openat(source.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor that we own.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn read_rules(source: &Dir, relative: &Path) -> io::Result<Option<Gitignore>> {
+    let file = match open_entry(source, c".gitignore") {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    // Bound rule input even when .gitignore itself is excluded from the copy.
+    const MAX_RULE_BYTES: u64 = 1024 * 1024;
+    let mut text = String::new();
+    file.take(MAX_RULE_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_RULE_BYTES {
+        return Err(io::Error::other("rule file exceeds 1 MiB"));
+    }
+    let mut builder = GitignoreBuilder::new(relative);
+    for (line_no, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        builder.add_line(None, line).map_err(|_| {
+            io::Error::other(format!("invalid ignore rule on line {}", line_no + 1))
+        })?;
+    }
+    let rules = builder
+        .build()
+        .map_err(|_| io::Error::other("cannot compile ignore rules"))?;
+    Ok((!rules.is_empty()).then_some(rules))
+}
+
 impl Budget<'_> {
+    fn ignored(&self, path: &Path, is_dir: bool) -> bool {
+        // The nearest matching rule wins, including a negation. We never
+        // enter ignored directories, so a child cannot resurrect its parent.
+        self.rules
+            .iter()
+            .rev()
+            .map(|rules| rules.matched(path, is_dir))
+            .find(|matched| !matched.is_none())
+            .is_some_and(|matched| matched.is_ignore())
+    }
+
     fn directory(&mut self, source: &Dir, relative: &Path, depth: usize) -> io::Result<()> {
         if depth == 0 {
             return Err(io::Error::other("workspace nesting limit exceeded"));
@@ -68,15 +157,36 @@ impl Budget<'_> {
         if let Some(root) = self.target {
             fs::create_dir(root.join(relative))?;
         }
+        let inherited = self.rules.len();
+        if self.policy.exclude_gitignore
+            && let Some(rules) = read_rules(source, relative).map_err(|e| {
+                io::Error::other(format!(
+                    "cannot apply {:?}: {e}",
+                    relative.join(".gitignore")
+                ))
+            })?
+        {
+            self.rules.push(rules);
+        }
         for entry in source.entries()? {
             let entry = entry?;
-            self.entries = self
-                .entries
-                .checked_sub(1)
-                .ok_or_else(|| io::Error::other("workspace entry limit exceeded"))?;
             let name = entry.file_name();
+            if self.policy.exclude.contains(&name)
+                || (self.policy.exclude_gitignore && name.eq_ignore_ascii_case(".git"))
+            {
+                continue;
+            }
             let dest = relative.join(&name);
             let kind = entry.file_type()?;
+            if self.ignored(&dest, kind.is_dir()) {
+                continue;
+            }
+            self.entries = self.entries.checked_sub(1).ok_or_else(|| {
+                io::Error::other(format!(
+                    "workspace entry limit exceeded ({} entries)",
+                    self.policy.max_entries
+                ))
+            })?;
             if kind.is_symlink() {
                 let link = source.read_link_contents(&name)?;
                 if let Some(root) = self.target {
@@ -93,19 +203,25 @@ impl Budget<'_> {
 
             // A directory entry is one component. Refuse links even if the
             // entry changed after enumeration, and avoid blocking on FIFOs.
-            let name = CString::new(name.as_bytes())?;
-            let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-            // SAFETY: source and the terminated name live through openat.
-            let fd = unsafe { libc::openat(source.as_raw_fd(), name.as_ptr(), flags) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: openat returned a new descriptor that we own.
-            let file = unsafe { File::from_raw_fd(fd) };
+            let file = open_entry(source, &CString::new(name.as_bytes())?)?;
             let meta = file.metadata()?;
+            if self.policy.exclude_gitignore && meta.is_dir() != kind.is_dir() {
+                return Err(io::Error::other("project entry type changed while copying"));
+            }
             if meta.is_dir() {
                 self.directory(&Dir::from_std_file(file), &dest, depth - 1)?;
             } else if meta.is_file() {
+                // Reject oversized files before creating output, including sparse
+                // files. Still charge actual reads if a file grows during copying.
+                let limit = || {
+                    io::Error::other(format!(
+                        "workspace byte limit exceeded ({} bytes) while copying {dest:?}",
+                        self.policy.max_bytes
+                    ))
+                };
+                if meta.len() > self.bytes {
+                    return Err(limit());
+                }
                 let mut output = self
                     .target
                     .map(|root| File::create_new(root.join(&dest)))
@@ -118,10 +234,7 @@ impl Budget<'_> {
                     if n == 0 {
                         break;
                     }
-                    self.bytes = self
-                        .bytes
-                        .checked_sub(n as u64)
-                        .ok_or_else(|| io::Error::other("workspace byte limit exceeded"))?;
+                    self.bytes = self.bytes.checked_sub(n as u64).ok_or_else(limit)?;
                     if let Some(output) = &mut output {
                         output.write_all(&buffer[..n])?;
                     }
@@ -139,6 +252,7 @@ impl Budget<'_> {
                 return Err(io::Error::other("unsupported workspace file type"));
             }
         }
+        self.rules.truncate(inherited);
         Ok(())
     }
 }
@@ -147,6 +261,91 @@ impl Budget<'_> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn gitignore_rules_are_relative_to_their_directory_and_bound_to_the_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::write(temp.path().join(".gitignore"), "visible\n").unwrap();
+        fs::create_dir_all(input.join("src/deep")).unwrap();
+        fs::create_dir_all(input.join("other/cache")).unwrap();
+        fs::write(
+            input.join(".gitignore"),
+            "\u{feff}/top\r\n# comment\r\ncache/\n**/debug/*.log\n*.key\n\\#secret\n",
+        )
+        .unwrap();
+        fs::write(input.join("src/.gitignore"), "/local\n!ok.key\n").unwrap();
+        fs::create_dir(input.join("src/deep/debug")).unwrap();
+        let keep = [
+            "visible",
+            "src/top",
+            "src/deep/local",
+            "src/ok.key",
+            "src/cache",
+        ];
+        let skip = [
+            "top",
+            "#secret",
+            "src/local",
+            "other/ok.key",
+            "src/deep/debug/a.log",
+        ];
+        for name in keep.iter().chain(&skip) {
+            fs::write(input.join(name), "data").unwrap();
+        }
+        // A pruned subtree's rules must never be opened.
+        fs::write(input.join("other/cache/.gitignore"), [0xff]).unwrap();
+        let grant = File::open(&input).unwrap().into();
+        fs::rename(&input, temp.path().join("moved")).unwrap();
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join(".gitignore"), "*\n").unwrap();
+        let staged = temp.path().join("staged");
+        WorkspaceCopy {
+            exclude_gitignore: true,
+            exclude: [OsString::from(".gitignore")].into(),
+            ..WorkspaceCopy::default()
+        }
+        .stage(&grant, &staged)
+        .unwrap();
+        for name in keep {
+            assert!(staged.join(name).is_file(), "missing {name}");
+        }
+        for name in skip
+            .into_iter()
+            .chain(["other/cache", ".gitignore", "src/.gitignore"])
+        {
+            assert!(!staged.join(name).exists(), "unexpected {name}");
+        }
+    }
+
+    #[test]
+    fn unsafe_or_unreadable_rules_stop_the_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::create_dir(&input).unwrap();
+        let grant = File::open(&input).unwrap().into();
+        let rules = input.join(".gitignore");
+        let outside = temp.path().join("outside");
+        fs::write(&outside, "ignored\n").unwrap();
+        std::os::unix::fs::symlink(&outside, &rules).unwrap();
+        let policy = WorkspaceCopy {
+            exclude_gitignore: true,
+            ..WorkspaceCopy::default()
+        };
+        let rejects = |dest: &str| {
+            let err = policy.stage(&grant, &temp.path().join(dest)).unwrap_err();
+            assert!(err.to_string().contains(".gitignore"), "{err}");
+        };
+        rejects("linked");
+        fs::remove_file(&rules).unwrap();
+        fs::write(&rules, [0xff]).unwrap();
+        rejects("invalid");
+        File::create(&rules)
+            .unwrap()
+            .set_len(1024 * 1024 + 1)
+            .unwrap();
+        rejects("oversized");
+    }
 
     #[test]
     fn staging_uses_the_grant_and_keeps_links_and_executable_bits() {
@@ -185,14 +384,15 @@ mod tests {
         fs::create_dir(&input).unwrap();
         let dir = Dir::from_std_file(File::open(&input).unwrap());
         fs::write(input.join("data"), "abc").unwrap();
-        let mut budget = Budget {
-            target: Some(&temp.path().join("large")),
-            tree: None,
-            entries: 2,
-            bytes: 2,
+        let policy = WorkspaceCopy {
+            max_bytes: 2,
+            ..WorkspaceCopy::default()
         };
-        assert!(budget.directory(&dir, Path::new(""), 2).is_err());
+        let grant = dir.into_std_file().into();
+        let target = temp.path().join("large");
+        assert!(policy.stage(&grant, &target).is_err());
+        assert!(!target.join("data").exists());
         let _socket = UnixListener::bind(input.join("socket")).unwrap();
-        assert!(copy(&dir.into_std_file().into(), &temp.path().join("special")).is_err());
+        assert!(copy(&grant, &temp.path().join("special")).is_err());
     }
 }
