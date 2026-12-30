@@ -354,16 +354,15 @@ pub(super) fn review_series(
         "not approved on the terminal"
     );
     record.grant(config)?;
-    replay::apply(&record.target, &tools.bundle, &history, &recovery, || {
-        record.grant(config)?;
-        let refused = snapshot.export(changes)?;
-        ensure!(
-            refused.is_empty(),
-            "file export incomplete, some files may already have changed: {}",
-            review::shown_name(&refused[0].to_string())
-        );
-        Ok(())
-    })?;
+    replay::apply(
+        &record.target,
+        &tools.bundle,
+        &history,
+        &recovery,
+        snapshot,
+        changes,
+        || record.grant(config).map(drop),
+    )?;
     eprintln!("capos: applied {} Git commit(s)", record.commits);
     Ok(())
 }

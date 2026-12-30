@@ -191,6 +191,14 @@ review = true
         String::from_utf8(result.stdout).unwrap().trim_end().into()
     }
 
+    fn assert_git_unchanged(&self, head: &str, index: &[u8]) {
+        assert_eq!(self.git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(fs::read(self.root.join(".git/index")).unwrap(), index);
+        for lock in ["index.lock", "HEAD.lock", "refs/heads/host-branch.lock"] {
+            assert!(!self.root.join(".git").join(lock).exists(), "{lock}");
+        }
+    }
+
     fn export_history(&self, script: &str) -> String {
         let bundle = PathBuf::from(std::env::var_os("CAPOS_CODEX_TOOLS").unwrap())
             .canonicalize()
@@ -480,6 +488,170 @@ echo unfinished > notes
         fs::read_to_string(f.root.join("untracked")).unwrap(),
         "local addition\n"
     );
+    f.assert_no_changes();
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn history_can_be_retried_after_a_host_edit_during_confirmation() {
+    let f = Fixture::new();
+    let diff = f.export_history("echo unfinished >> notes");
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let original = fs::read(f.root.join(".git/index")).unwrap();
+    let notes = f.root.join("notes");
+
+    let log = terminal::terminal_with(
+        f.cli().args(["apply", "latest"]),
+        "allow?",
+        b"y\n",
+        2,
+        || fs::write(&notes, "host edit\n").unwrap(),
+    );
+    assert!(log.contains("workspace changed since staging"), "{log}");
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "host edit\n");
+    f.assert_git_unchanged(&head, &original);
+
+    fs::write(&notes, "original\n").unwrap();
+    assert_eq!(f.ok(&["diff", "latest"]), diff);
+    terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 0);
+    assert_eq!(f.git(&["rev-parse", "HEAD^"]), head);
+    assert_eq!(f.git(&["show", "HEAD:notes"]), "revised");
+    assert_eq!(fs::read_to_string(notes).unwrap(), "revised\nunfinished\n");
+    f.assert_no_changes();
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn history_write_failure_restores_the_workspace_and_keeps_the_export_for_retry() {
+    let f = Fixture::new();
+    let tool = f.root.join("binary");
+    fs::write(&tool, b"\0original\xff").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(f.root.join("obsolete"), "remove me\n").unwrap();
+    let protected = f.root.join("readonly");
+    fs::create_dir(&protected).unwrap();
+    fs::write(protected.join("notes"), "original\n").unwrap();
+    // The copy is writable. Removals come after writes, so the last removal
+    // fails after an executable replacement, a nested addition and a deletion.
+    let permissions = protected.metadata().unwrap().permissions();
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o555)).unwrap();
+    let diff = f.export_history(
+        r#"
+echo replacement > binary
+chmod -x binary
+mkdir -p added/nested
+echo new > added/nested/file
+git add -- binary added/nested/file
+git rm -q -- obsolete readonly/notes
+git commit -qm 'second revision'
+"#,
+    );
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let original = fs::read(f.root.join(".git/index")).unwrap();
+    let log = terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 2);
+    let retry = f.cli().args(["diff", "latest"]).output().unwrap();
+    fs::set_permissions(&protected, permissions).unwrap();
+    assert!(log.contains("readonly/notes"), "{log}");
+    for (path, text) in [
+        ("notes", "original\n"),
+        ("obsolete", "remove me\n"),
+        ("readonly/notes", "original\n"),
+        ("unrelated", "local edit\n"),
+        ("untracked", "local addition\n"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(f.root.join(path)).unwrap(),
+            text,
+            "{path}"
+        );
+    }
+    assert_eq!(fs::read(&tool).unwrap(), b"\0original\xff");
+    assert_eq!(tool.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+    assert!(!f.root.join("added").exists());
+    f.assert_git_unchanged(&head, &original);
+    assert_eq!(
+        f.git(&["status", "--porcelain"]),
+        " M unrelated\n?? untracked"
+    );
+    assert!(f.ok(&["list"]).contains("2 commits"));
+    assert!(retry.status.success(), "{retry:?}");
+    assert_eq!(String::from_utf8(retry.stdout).unwrap().trim(), diff);
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn history_index_install_failure_restores_files_and_allows_the_same_apply() {
+    struct ImmutableIndex<'a>(&'a Path);
+
+    impl Drop for ImmutableIndex<'_> {
+        fn drop(&mut self) {
+            let cleared = Command::new("/usr/bin/chflags")
+                .arg("nouchg")
+                .arg(self.0)
+                .status();
+            if !std::thread::panicking() {
+                assert!(cleared.unwrap().success());
+            }
+        }
+    }
+
+    let f = Fixture::new();
+    let diff = f.export_history("echo unfinished >> notes");
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let index = f.root.join(".git/index");
+    let original = fs::read(&index).unwrap();
+    let notes = f.root.join("notes");
+
+    // The disposable repo can create and populate index.lock, but macOS
+    // refuses to rename it over the immutable index at publication time.
+    assert!(
+        Command::new("/usr/bin/chflags")
+            .arg("uchg")
+            .arg(&index)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let guard = ImmutableIndex(&index);
+    let log = terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 2);
+    drop(guard);
+    assert!(log.contains("index"), "{log}");
+    f.assert_git_unchanged(&head, &original);
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "original\n");
+    assert_eq!(f.ok(&["diff", "latest"]), diff);
+
+    terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 0);
+    assert_eq!(f.git(&["rev-parse", "HEAD^"]), head);
+    assert_eq!(f.git(&["show", ":notes"]), "revised");
+    assert_eq!(fs::read_to_string(notes).unwrap(), "revised\nunfinished\n");
+    f.assert_no_changes();
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn history_ref_failure_restores_the_already_installed_index_and_files() {
+    let f = Fixture::new();
+    let diff = f.export_history("echo unfinished >> notes");
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let original = fs::read(f.root.join(".git/index")).unwrap();
+    // update-ref takes the branch lock in prepare, then appends its reflog
+    // during commit. Deny only that last operation.
+    let log = f.root.join(".git/logs/refs/heads/host-branch");
+    let permissions = log.metadata().unwrap().permissions();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o444)).unwrap();
+    let output = terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 2);
+    fs::set_permissions(log, permissions).unwrap();
+    assert!(
+        output.contains("could not commit the Git ref transaction"),
+        "{output}"
+    );
+    f.assert_git_unchanged(&head, &original);
+    assert_eq!(
+        fs::read_to_string(f.root.join("notes")).unwrap(),
+        "original\n"
+    );
+    assert_eq!(f.ok(&["diff", "latest"]), diff);
+    terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 0);
     f.assert_no_changes();
 }
 

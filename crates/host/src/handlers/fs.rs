@@ -37,6 +37,18 @@ fn names(path: &Path) -> Vec<String> {
         .collect()
 }
 
+// Keep ordinary permissions. The archive carries only a boolean for
+// executability, so a newly enabled execute bit is owner-only.
+pub(super) fn export_mode(existing: Option<u32>, executable: bool) -> u32 {
+    let mut mode = existing.unwrap_or(0o600) & 0o777;
+    if !executable {
+        mode &= !0o111;
+    } else if mode & 0o111 == 0 {
+        mode |= 0o100;
+    }
+    mode
+}
+
 impl DirWorkspace {
     /// Opens `path`. This is the one place where the host uses its own
     /// ambient authority over the file system.
@@ -202,17 +214,13 @@ impl DirWorkspace {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(text(e)),
         };
-        // Keep ordinary permission bits. The archive carries only a boolean
-        // for executability, so a newly enabled execute bit is owner-only.
-        let mut mode = existing
-            .as_ref()
-            .filter(|m| m.is_file())
-            .map_or(0o600, |m| m.permissions().mode() & 0o777);
-        if !executable {
-            mode &= !0o111;
-        } else if mode & 0o111 == 0 {
-            mode |= 0o100;
-        }
+        let mode = export_mode(
+            existing
+                .as_ref()
+                .filter(|m| m.is_file())
+                .map(|m| m.permissions().mode()),
+            executable,
+        );
         let path = Path::new(path);
         let (beside, mut file) = loop {
             let mut random = [0; 16];

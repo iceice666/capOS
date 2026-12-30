@@ -40,6 +40,10 @@ use super::{
 #[cfg(target_os = "linux")]
 use crate::vm_helper::HelperMount;
 
+#[cfg(target_os = "macos")]
+mod history;
+#[cfg(target_os = "macos")]
+pub use history::HistoryFiles;
 mod native_review;
 mod pipe;
 mod reviewed;

@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
-use capos::handlers::review;
+use cap_std::fs::Dir;
+use capos::handlers::{changes::Changes, review, vm::Snapshot};
 use serde::{Deserialize, Serialize};
 
 use super::{Blob, Commit, History};
@@ -471,8 +472,11 @@ pub(super) fn apply(
     bundle: &Path,
     history: &History,
     recovery: &str,
-    write_files: impl FnOnce() -> Result<()>,
+    snapshot: &Snapshot,
+    changes: &Changes,
+    recheck: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    let signals = capos::handlers::vm::Interrupts::install()?;
     let blocked = |err: anyhow::Error| anyhow::anyhow!("{err}\n{recovery}");
     let mut git = open_for_replay(project, bundle, history).map_err(blocked)?;
     let lock = git.repo.join("index.lock");
@@ -498,13 +502,71 @@ pub(super) fn apply(
             tip = git.replay(&tip, commit)?;
         }
         regular(&lock, INDEX_LIMIT)?.sync_all()?;
-        git.publish(&history.base, &tip, write_files)?;
-        fs::rename(&lock, git.repo.join("index"))
-            .context("Git history updated but could not install the new index")?;
-        Ok(())
+        // A private directory on the repository volume holds prepared files
+        // and, once exchanged, their originals. The Git subprocess has no
+        // access to it. Keep index.lock until the branch transaction resolves.
+        let scratch = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .prefix("capos-apply-")
+            .tempdir_in(&git.repo)?;
+        let private = Dir::open_ambient_dir(scratch.path(), cap_std::ambient_authority())?;
+        let mut files = snapshot.prepare_history(changes, &private)?;
+        let index = git.repo.join("index");
+        let old = scratch.path().join("original-index");
+        let new = scratch.path().join("prepared-index");
+        let mut installed = false;
+        let mut committing = false;
+        let result = git.publish(&history.base, &tip, || {
+            ensure!(!signals.interrupted(), "Git replay interrupted");
+            recheck()?;
+            files.install()?;
+            // Use extra links so both index versions stay available without
+            // ever releasing the index lock or truncating the live index.
+            fs::hard_link(&index, &old).context("cannot back up Git index")?;
+            fs::hard_link(&lock, &new).context("cannot stage Git index")?;
+            fs::rename(&new, &index).context("cannot install Git index")?;
+            installed = true;
+            ensure!(!signals.interrupted(), "Git replay interrupted");
+            committing = true;
+            Ok(())
+        });
+        let Err(error) = result else { return Ok(()) };
+        if committing {
+            // A lost reply after sending commit does not imply an abort.
+            // Never undo a worktree underneath a successfully updated HEAD.
+            let published = Base {
+                head: tip,
+                ..history.base.clone()
+            };
+            match git.base() {
+                Ok(base) if base == history.base => (),
+                Ok(base) if base == published => return Ok(()),
+                _ => anyhow::bail!(
+                    "{error:#}; cannot confirm Git ref state, inspect HEAD and index before retrying. Recovery files: {:?}",
+                    scratch.keep()
+                ),
+            }
+        }
+        let index_undo = if installed {
+            fs::rename(&old, &index)
+        } else {
+            Ok(())
+        };
+        let workspace_undo = files.rollback();
+        if index_undo.is_err() || workspace_undo.is_err() {
+            let mut report = format!("{error:#}");
+            if let Err(e) = index_undo {
+                write!(report, "\nGit index rollback failed: {e}")?;
+            }
+            if let Err(e) = workspace_undo {
+                write!(report, "\n{e:#}")?;
+            }
+            anyhow::bail!("{report}\nRecovery files: {:?}", scratch.keep());
+        }
+        Err(error)
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(lock);
+    if let Err(e) = fs::remove_file(&lock) {
+        eprintln!("capos: could not release Git index lock: {e}");
     }
     result
 }

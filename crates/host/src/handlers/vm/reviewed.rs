@@ -102,6 +102,24 @@ impl Snapshot {
         Arc::new(self)
     }
 
+    pub(super) fn recheck(&self) -> Outcome<()> {
+        // Reopen only to check identity. Writes always use the original handle.
+        let current = std::fs::metadata(&self.original).map_err(failed)?;
+        let root = stage::Node::Directory(current.dev(), current.ino(), current.mode());
+        if self.baseline.get(Path::new("")) != Some(&root)
+            || self
+                .policy
+                .inspect(&self.host.mount()?.dir, None)
+                .map_err(failed)?
+                != self.baseline
+        {
+            return Err(Error::Rejected(
+                "conflict: workspace changed since staging".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn fingerprint(&self) -> String {
         use sha2::{Digest, Sha256};
         use std::os::unix::ffi::OsStrExt;
@@ -200,20 +218,7 @@ impl Workspace for Snapshot {
             save(&mut changes.complete_archive().map_err(failed)?)?;
             return Ok(Vec::new());
         }
-        // Reopen only to check identity. Writes always use the original handle.
-        let current = std::fs::metadata(&self.original).map_err(failed)?;
-        let root = stage::Node::Directory(current.dev(), current.ino(), current.mode());
-        if self.baseline.get(Path::new("")) != Some(&root)
-            || self
-                .policy
-                .inspect(&self.host.mount()?.dir, None)
-                .map_err(failed)?
-                != self.baseline
-        {
-            return Err(Error::Rejected(
-                "conflict: workspace changed since staging".into(),
-            ));
-        }
+        self.recheck()?;
         self.host.export(changes)
     }
 }
