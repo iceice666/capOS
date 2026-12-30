@@ -16,16 +16,15 @@
 //! takes over the process that starts it.
 
 use std::fs::File;
-#[cfg(target_os = "linux")]
-use std::io;
-use std::io::Read;
+use std::io::{self, Read};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -344,15 +343,11 @@ impl Executor for VmExecutor {
         let mut wait = || -> Outcome<_> {
             loop {
                 if let Some(status) = child.try_wait().map_err(|e| failed("wait", &e))? {
-                    check_usage()?;
-                    return Ok(status);
+                    return Ok(Some(status));
                 }
                 let now = Instant::now();
                 if now >= deadline {
-                    return Err(Error::Failed(format!(
-                        "microVM: killed after {} seconds",
-                        self.config.timeout.as_secs()
-                    )));
+                    return Ok(None);
                 }
                 if now >= next_check {
                     check_usage()?;
@@ -370,11 +365,20 @@ impl Executor for VmExecutor {
                 }
             }
         };
-        let status = wait().inspect_err(|_| {
-            let _ = child.kill();
-            let _ = child.wait();
-        })?;
-        // The proxy stays up until the VM is gone.
+        let status = match wait() {
+            Ok(Some(status)) => status,
+            failure => {
+                let kill = child.kill();
+                return Err(stop_helper(
+                    child,
+                    scratch,
+                    kill,
+                    failure.err(),
+                    self.config.timeout,
+                ));
+            }
+        };
+        check_usage()?;
         drop(proxy);
         if let Some(pipes) = pipes {
             let exit_code = pipes.exit_code().ok_or_else(|| {
@@ -456,6 +460,65 @@ impl Executor for VmExecutor {
             refused,
         })
     }
+}
+
+// A host can deny SIGKILL. Never block the foreground session indefinitely,
+// or remove the guest's backing directories before its helper is reaped.
+fn stop_helper(
+    mut child: Child,
+    scratch: tempfile::TempDir,
+    kill: io::Result<()>,
+    failure: Option<Error>,
+    timeout: Duration,
+) -> Error {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let timed_out = failure.is_none();
+    let mut reason = match failure {
+        Some(Error::Failed(message)) => message,
+        Some(error) => error.to_string(),
+        None => format!("microVM: timed out after {} seconds", timeout.as_secs_f64()),
+    };
+    if let Err(e) = &kill {
+        reason.push_str(&format!("; cannot kill helper {}: {e}", child.id()));
+    }
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if kill.is_ok() && status.signal() == Some(libc::SIGKILL) && timed_out {
+                    return Error::Failed(format!(
+                        "microVM: killed after {} seconds",
+                        timeout.as_secs_f64()
+                    ));
+                }
+                return Error::Failed(format!("{reason}; helper {status}"));
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => break,
+            Err(e) => {
+                reason.push_str(&format!("; cannot reap helper: {e}"));
+                break;
+            }
+        }
+    }
+    // Withdraw the proxy and restore terminal state when the caller returns.
+    // If thread creation fails, leave the private directory in place.
+    let pid = child.id();
+    let path = scratch.keep();
+    let retained = path.clone();
+    let reaper = std::thread::Builder::new()
+        .name("capos-reaper".into())
+        .spawn(move || {
+            if child.wait().is_ok() {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        });
+    let cleanup = match reaper {
+        Ok(_) => "cleanup deferred".into(),
+        Err(e) => format!("cannot start reaper, scratch retained: {e}"),
+    };
+    Error::Failed(format!(
+        "{reason}; helper {pid} exit unconfirmed, {cleanup}. If the host exits first, remove {retained:?} only after the helper exits"
+    ))
 }
 
 // The only directory in the protocol is changes/. Bound traversal even
@@ -557,6 +620,46 @@ fn last_lines(text: &str, count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_kill_defers_cleanup_until_the_helper_exits() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().to_owned();
+        // Keep stdin open until the caller gets control back. The watchdog
+        // closes it eventually so a regression cannot hang the test suite.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read line || exit 0"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let held = child.stdin.take().unwrap();
+        let (done, release) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            let _ = release.recv_timeout(Duration::from_secs(5));
+            drop(held);
+        });
+        let reason = stop_helper(
+            child,
+            scratch,
+            Err(io::ErrorKind::PermissionDenied.into()),
+            None,
+            Duration::from_secs(1),
+        )
+        .to_string();
+        assert!(reason.contains("timed out"), "{reason}");
+        assert!(reason.contains("cannot kill helper"), "{reason}");
+        assert!(!reason.contains("killed after"), "{reason}");
+        assert!(reason.contains("cleanup deferred"), "{reason}");
+        assert!(reason.contains(path.to_str().unwrap()), "{reason}");
+        assert!(path.is_dir());
+        done.send(()).unwrap();
+        watchdog.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn command_lines_keep_every_word_intact() {

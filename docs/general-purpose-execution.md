@@ -43,6 +43,8 @@ target/capos exec -t --scratch src=./sample --timeout 300 -- bash -i
 
 主機在互動期間使用 raw mode，正常退出、逾時或收到 SIGTERM 後還原終端設定。SIGKILL 等無法攔截的情況不保證還原。終端所顯示的文字和控制序列來自 guest，請勿將其中的提示當成 capOS 授權請求。`exec --tty` 不開放網路，不能搭配 `--pipe` 或 `--review`。如需分開 stdout 和 stderr，請使用下方的管線模式。
 
+若逾時、控制檔超額或管線中斷，主機會嘗試終止 VM helper。若無法在 250 毫秒內確認 helper 已退出，capOS 會回報 `exit unconfirmed`、PID 和暫存路徑，並嘗試在背景等待退出後清理。此時 helper 可能仍在執行。若 capOS 先退出，請確認該 helper 已結束，再清理訊息中列出的暫存目錄。
+
 ### 非互動管線
 
 ```sh
