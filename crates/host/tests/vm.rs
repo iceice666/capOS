@@ -1231,6 +1231,18 @@ mod tty {
         }
 
         fn start(script: &str, timeout: &str, scratch: Option<&Path>) -> Self {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_capos"));
+            command.args(["exec", "--tty", "--timeout", timeout]);
+            if let Some(path) = scratch {
+                command
+                    .arg("--scratch")
+                    .arg(format!("src={}", path.display()));
+            }
+            command.args(["--", "sh", "-ec", script]);
+            Self::spawn(command)
+        }
+
+        fn spawn(mut command: Command) -> Self {
             let (mut master, mut slave) = (-1, -1);
             let mut size = libc::winsize {
                 ws_row: 31,
@@ -1247,15 +1259,7 @@ mod tty {
                 (File::from_raw_fd(master), File::from_raw_fd(slave))
             };
             let saved = attributes(&slave);
-            let mut command = Command::new(env!("CARGO_BIN_EXE_capos"));
-            command.args(["exec", "--tty", "--timeout", timeout]);
-            if let Some(path) = scratch {
-                command
-                    .arg("--scratch")
-                    .arg(format!("src={}", path.display()));
-            }
             let child = command
-                .args(["--", "sh", "-ec", script])
                 .stdin(slave.try_clone().unwrap())
                 .stdout(slave.try_clone().unwrap())
                 .stderr(slave.try_clone().unwrap())
@@ -1309,6 +1313,108 @@ mod tty {
             assert_eq!(attrs.c_cflag, self.saved.c_cflag);
             assert_eq!(attrs.c_cc, self.saved.c_cc);
         }
+    }
+
+    #[test]
+    fn deferred_review_checks_conflicts_and_consumes_only_after_approval() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let Some(_) = executor() else { return };
+        let (temp, inside) = tree();
+        let config = temp.path().join("private");
+        fs::create_dir(&config).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_capos"));
+            command.arg("--config-dir").arg(&config);
+            command
+        };
+        let run = |script: &str| {
+            cli()
+                .args([
+                    "exec",
+                    "--defer",
+                    "--review",
+                    &format!("src={}", inside.display()),
+                    "--",
+                    "sh",
+                    "-ec",
+                    script,
+                ])
+                .output()
+                .unwrap()
+        };
+        let file = inside.join("notes.txt");
+        assert_eq!(
+            run("echo failed > src/notes.txt; exit 4").status.code(),
+            Some(4)
+        );
+        assert_eq!(fs::read_dir(&config).unwrap().count(), 0);
+        let save = || {
+            let out = run("echo changed > src/notes.txt");
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("capos: saved change set ")
+                .unwrap()
+                .to_owned()
+        };
+        let id = save();
+        let action = |name: &str| {
+            let mut command = cli();
+            command.args([name, &id]);
+            command
+        };
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello\n");
+        let diff = action("diff").output().unwrap();
+        assert!(diff.status.success(), "{diff:?}");
+        let text = String::from_utf8(diff.stdout).unwrap();
+        assert!(
+            text.contains("-hello") && text.contains("+changed"),
+            "{text}"
+        );
+        assert!(!action("apply").output().unwrap().status.success());
+        let mut session = Session::spawn(action("apply"));
+        session.expect("allow?");
+        assert!(!action("discard").output().unwrap().status.success());
+        fs::write(&file, "later").unwrap();
+        session.master.write_all(b"y\n").unwrap();
+        session.finish(2);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "later");
+        assert!(!action("diff").output().unwrap().status.success());
+        fs::write(&file, "hello\n").unwrap();
+        for (answer, code) in [("n\n", 2), ("y\n", 0)] {
+            let mut session = Session::spawn(action("apply"));
+            session.expect("allow?");
+            session.master.write_all(answer.as_bytes()).unwrap();
+            session.finish(code);
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "changed\n");
+        assert!(!action("diff").output().unwrap().status.success());
+        fs::write(&file, "hello\n").unwrap();
+        let other = save();
+        fs::write(config.join(format!("changes-{other}")), "damaged").unwrap();
+        assert!(
+            !cli()
+                .args(["diff", &other])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            cli()
+                .args(["discard", &other])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(fs::read_dir(&config).unwrap().count(), 0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello\n");
     }
 
     impl Drop for Session {

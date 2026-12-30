@@ -97,6 +97,7 @@ enum Entry {
 /// The changes to one workspace, as an archive that can be read again.
 pub struct Changes {
     archive: File,
+    complete: bool,
     list: Vec<Change>,
     /// For each change in `list`, its number among the changes in the
     /// archive. They differ when some changes were taken out.
@@ -108,7 +109,7 @@ impl Changes {
     /// Native review requires the two terminating tar blocks, including
     /// the first one consumed by tar::Archive. EOF alone is ambiguous.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-    pub(crate) fn read_complete(archive: File) -> io::Result<Self> {
+    pub fn read_complete(archive: File) -> io::Result<Self> {
         let len = archive.metadata()?.len();
         if len > 256 * 1024 * 1024 || !len.is_multiple_of(512) {
             return Err(invalid("oversized or misaligned export"));
@@ -135,7 +136,19 @@ impl Changes {
         if !changes.unusable.is_empty() {
             return Err(invalid("export contains unsupported entries"));
         }
+        changes.complete = true;
         Ok(changes)
+    }
+
+    // A filtered decision must never expose excluded entries to storage.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    pub(crate) fn complete_archive(&self) -> io::Result<impl Read + '_> {
+        if !self.complete {
+            return Err(invalid("only complete exports can be saved"));
+        }
+        let mut file = &self.archive;
+        file.rewind()?;
+        Ok(file)
     }
 
     /// Reads the list of changes from an archive.
@@ -156,6 +169,7 @@ impl Changes {
         })?;
         Ok(Self {
             archive,
+            complete: false,
             origin: (0..list.len()).collect(),
             list,
             unusable,
@@ -176,6 +190,7 @@ impl Changes {
             }
         }
         let mut rest = Self {
+            complete: false,
             archive: self.archive.try_clone()?,
             list: Vec::new(),
             origin: Vec::new(),

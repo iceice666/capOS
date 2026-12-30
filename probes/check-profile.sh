@@ -23,6 +23,13 @@ entry = "/bin/cat"
 workspace = "src"
 access = "ro"
 arguments = "paths"
+[apps.edit]
+command = "my-vm-sed"
+rootfs = "$CAPOS_ROOTFS"
+entry = "/bin/sed"
+workspace = "src"
+access = "review"
+arguments = "any"
 CAT
 # A profile must not inherit ambient VM configuration.
 export CAPOS_VM_HELPER=/missing CAPOS_ROOTFS=/missing CAPOS_LIBKRUN=/missing
@@ -33,6 +40,10 @@ cat > capos.toml <<'TOML'
 cwd = "src"
 [apps.show.workspace]
 src = "ro"
+[apps.edit]
+cwd = "src"
+[apps.edit.workspace]
+src = "review"
 TOML
 "$cli" approve --fingerprint "$("$cli" plan | awk '/^fingerprint/{print $2}')"
 test "$("$cli" exec --app show -- 'my file')" = bar
@@ -44,6 +55,16 @@ eval "$(direnv export bash)"
 test -n "${DIRENV_REQUIRED:-}"
 direnv allow
 test "$(direnv exec . my-vm-cat 'my file')" = bar
+if "$cli" exec --app show --defer -- 'my file'; then exit 1; fi
+"$cli" exec --app edit --defer -- -i 's/bar/baz/' 'my file' 2>"$base/receipt"
+id=$(awk '/^capos: saved change set /{print $NF}' "$base/receipt")
+test "$(cat 'src/my file')" = bar
+"$cli" diff "$id" | grep -F '+baz'
+"$cli" revoke
+if "$cli" diff "$id"; then exit 1; fi
+"$cli" approve --fingerprint "$("$cli" plan | awk '/^fingerprint/{print $2}')"
+if "$cli" diff "$id"; then exit 1; fi
+"$cli" discard "$id"
 "$cli" revoke
 if "$bin/my-vm-cat" 'my file'; then exit 1; fi
 echo "Profile activation and revocation passed"

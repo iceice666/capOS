@@ -9,7 +9,10 @@ use crate::handlers::changes::{Change, Changes, Refusal};
 use crate::handlers::fs::DirWorkspace;
 use crate::handlers::hold::{Approver, Held, Outbox};
 
-struct Snapshot {
+type Save = dyn Fn(&mut dyn io::Read) -> Outcome<()> + Send + Sync;
+
+pub struct Snapshot {
+    save: Option<Box<Save>>,
     original: PathBuf,
     host: DirWorkspace,
     input: DirWorkspace,
@@ -30,31 +33,83 @@ pub fn reviewed_grant(
     path: &Path,
     approver: Arc<dyn Approver>,
 ) -> Outcome<Arc<dyn Workspace>> {
-    let scratch = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .map_err(failed)?;
-    if scratch
-        .path()
-        .canonicalize()
-        .map_err(failed)?
-        .starts_with(path.canonicalize().map_err(failed)?)
-    {
-        return Err(Error::Denied(
-            "the reviewed workspace contains the staging directory".into(),
-        ));
+    let snapshot = Arc::new(Snapshot::capture(host, path)?);
+    Ok(Held::<dyn Workspace>::wrap(
+        snapshot,
+        approver,
+        Outbox::default(),
+    ))
+}
+
+impl Snapshot {
+    pub fn capture(host: DirWorkspace, path: &Path) -> Outcome<Self> {
+        let scratch = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(failed)?;
+        if scratch
+            .path()
+            .canonicalize()
+            .map_err(failed)?
+            .starts_with(path.canonicalize().map_err(failed)?)
+        {
+            return Err(Error::Denied(
+                "the reviewed workspace contains the staging directory".into(),
+            ));
+        }
+        let root = scratch.path().join("input");
+        let baseline = stage::inspect(&host.mount()?.dir, Some(&root)).map_err(failed)?;
+        let input = DirWorkspace::open(&root).map_err(failed)?;
+        Ok(Self {
+            save: None,
+            original: path.to_owned(),
+            host,
+            input,
+            baseline,
+            _scratch: scratch,
+        })
     }
-    let root = scratch.path().join("input");
-    let baseline = stage::inspect(&host.mount()?.dir, Some(&root)).map_err(failed)?;
-    let input = DirWorkspace::open(&root).map_err(failed)?;
-    let snapshot: Arc<dyn Workspace> = Arc::new(Snapshot {
-        original: path.to_owned(),
-        host,
-        input,
-        baseline,
-        _scratch: scratch,
-    });
-    Ok(Held::wrap(snapshot, approver, Outbox::default()))
+
+    pub fn defer(
+        mut self,
+        save: impl Fn(&mut dyn io::Read) -> Outcome<()> + Send + Sync + 'static,
+    ) -> Arc<dyn Workspace> {
+        self.save = Some(Box::new(save));
+        Arc::new(self)
+    }
+
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::ffi::OsStrExt;
+        fn path(hash: &mut Sha256, path: &Path) {
+            let bytes = path.as_os_str().as_bytes();
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"capos-tree-v1");
+        for (name, node) in &self.baseline {
+            path(&mut hash, name);
+            match node {
+                stage::Node::Directory(dev, ino, mode) => {
+                    hash.update(b"d");
+                    hash.update(dev.to_le_bytes());
+                    hash.update(ino.to_le_bytes());
+                    hash.update(mode.to_le_bytes());
+                }
+                stage::Node::File(mode, digest) => {
+                    hash.update(b"f");
+                    hash.update(mode.to_le_bytes());
+                    hash.update(digest);
+                }
+                stage::Node::Link(target) => {
+                    hash.update(b"l");
+                    path(&mut hash, target);
+                }
+            }
+        }
+        format!("{:x}", hash.finalize())
+    }
 }
 
 fn failed(error: io::Error) -> Error {
@@ -116,6 +171,10 @@ impl Workspace for Snapshot {
         }
     }
     fn export(&self, changes: &Changes) -> Outcome<Vec<Refusal>> {
+        if let Some(save) = &self.save {
+            save(&mut changes.complete_archive().map_err(failed)?)?;
+            return Ok(Vec::new());
+        }
         // Reopen only to check identity. Writes always use the original handle.
         let current = std::fs::metadata(&self.original).map_err(failed)?;
         let root = stage::Node::Directory(current.dev(), current.ino(), current.mode());

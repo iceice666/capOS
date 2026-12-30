@@ -45,7 +45,7 @@ mod pipe;
 mod reviewed;
 mod stage;
 mod terminal;
-pub use reviewed::{reviewed_grant, reviewed_workspace};
+pub use reviewed::{Snapshot, reviewed_grant, reviewed_workspace};
 
 /// Most bytes of stdout or of stderr returned to the caller.
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;

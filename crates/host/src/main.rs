@@ -17,6 +17,8 @@ use capos::handlers::{Handler, HandlerSet};
 use capos::manifest::Manifest;
 use capos::runtime;
 
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+mod changeset;
 mod npm;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod profile;
@@ -94,6 +96,15 @@ enum Command {
     },
     /// Fetch locked dependencies from one HTTPS registry, then build in a fresh offline VM.
     NpmBuild(npm::Options),
+    /// Preview a saved change set against its original workspace.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    Diff { id: String },
+    /// Review and apply a saved change set on the terminal.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    Apply { id: String },
+    /// Delete a saved change set without touching its workspace.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    Discard { id: String },
     /// Run a Linux command offline in a fresh microVM, starting in /work.
     Exec {
         /// Run an approved project app with its catalog entry and workspace.
@@ -114,6 +125,9 @@ enum Command {
         /// Allow changes to one snapshot after successful execution and terminal review.
         #[arg(long, value_name = "NAME=PATH")]
         review: Option<String>,
+        /// Save a successful review export for later approval (24 hours).
+        #[arg(long)]
+        defer: bool,
         #[command(flatten)]
         streams: Streams,
         /// Command and arguments inside the guest.
@@ -286,6 +300,12 @@ fn real_main() -> Result<ExitCode> {
         | Command::Activate { .. }
         | Command::Revoke { .. } => bail!("profiles require Linux or Apple Silicon"),
         Command::NpmBuild(options) => npm::build(options),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Diff { id } => changeset::run(cli.config_dir, id, changeset::Action::Diff),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Apply { id } => changeset::run(cli.config_dir, id, changeset::Action::Apply),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Discard { id } => changeset::run(cli.config_dir, id, changeset::Action::Discard),
         Command::Exec {
             app,
             project,
@@ -295,6 +315,7 @@ fn real_main() -> Result<ExitCode> {
             streams,
             limits,
             review,
+            defer,
             argv,
         } => {
             if let Some(name) = app {
@@ -306,7 +327,7 @@ fn real_main() -> Result<ExitCode> {
                     cli.config_dir,
                     project.unwrap_or_else(|| ".".into()),
                 )?
-                .run(&name, profile, argv, limits);
+                .run(&name, profile, argv, limits, defer);
                 #[cfg(not(any(
                     target_os = "linux",
                     all(target_os = "macos", target_arch = "aarch64")
@@ -336,18 +357,30 @@ fn real_main() -> Result<ExitCode> {
                 };
                 grants.push((name.to_owned(), Handler::Workspace(workspace)));
             }
+            if defer && review.is_none() {
+                bail!("--defer requires --review or a review app");
+            }
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+            let mut receipt = changeset::Receipt::default();
             if let Some(spec) = review {
                 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                 {
                     use std::io::IsTerminal;
                     let (name, path) = split_grant(&spec, "--review NAME=PATH")?;
-                    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-                        bail!("--review requires a terminal on stdin and stderr");
-                    }
-                    let workspace = capos::handlers::vm::reviewed_workspace(
-                        Path::new(path),
-                        Arc::new(AskOnTerminal),
-                    )?;
+                    let workspace = if defer {
+                        let path = Path::new(path).canonicalize()?;
+                        let config = profile::config_path(cli.config_dir, &path)?;
+                        let host = DirWorkspace::open(&path)?;
+                        receipt.capture(config, path, host, None)?
+                    } else {
+                        if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+                            bail!("--review requires a terminal on stdin and stderr");
+                        }
+                        capos::handlers::vm::reviewed_workspace(
+                            Path::new(path),
+                            Arc::new(AskOnTerminal),
+                        )?
+                    };
                     grants.push((name.to_owned(), Handler::Workspace(workspace)));
                 }
                 #[cfg(not(any(
@@ -357,7 +390,10 @@ fn real_main() -> Result<ExitCode> {
                 bail!("cannot review {spec} without microVM support");
             }
             let executor = vm_executor(Some(limits), streams)?;
-            execute_vm(executor.as_ref(), &argv, grants)
+            let result = execute_vm(executor.as_ref(), &argv, grants);
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+            receipt.report();
+            result
         }
         Command::Run {
             component,

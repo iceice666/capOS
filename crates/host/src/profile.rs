@@ -105,7 +105,7 @@ fn text(path: &Path) -> Result<&str> {
     Ok(s)
 }
 
-fn config_path(config: Option<PathBuf>, root: &Path) -> Result<PathBuf> {
+pub fn private_dir(config: Option<PathBuf>) -> Result<PathBuf> {
     let path = match config {
         Some(path) => path,
         None => {
@@ -123,12 +123,17 @@ fn config_path(config: Option<PathBuf>, root: &Path) -> Result<PathBuf> {
         "config directory must belong to you and be private (chmod 700)"
     );
     ensure!(
-        !path.starts_with(root) && !root.starts_with(&path),
-        "config directory and project must be separate"
-    );
-    ensure!(
         !text(&path)?.contains(':'),
         "config directory cannot contain ':'"
+    );
+    Ok(path)
+}
+
+pub fn config_path(config: Option<PathBuf>, root: &Path) -> Result<PathBuf> {
+    let path = private_dir(config)?;
+    ensure!(
+        !path.starts_with(root) && !root.starts_with(&path),
+        "config directory and project must be separate"
     );
     Ok(path)
 }
@@ -424,12 +429,20 @@ impl Profile {
         Ok(ExitCode::SUCCESS)
     }
 
+    pub fn review_target(mut self, name: &str, token: &str) -> Result<(PathBuf, DirWorkspace)> {
+        ensure!(self.approval()? == token, "project approval changed");
+        let app = self.apps.remove(name).context("unknown app")?;
+        ensure!(app.mode == Mode::Review, "review access required");
+        Ok((self.root.join(app.tool.workspace), app.grant))
+    }
+
     pub fn run(
         mut self,
         name: &str,
         profile: Option<String>,
         args: Vec<String>,
         limits: Limits,
+        defer: bool,
     ) -> Result<ExitCode> {
         let token = self.approval()?;
         if let Some(profile) = profile {
@@ -443,10 +456,25 @@ impl Profile {
         }
         self.app(name, &args)?;
         let app = self.apps.remove(name).unwrap();
+        ensure!(
+            !defer || app.mode == Mode::Review,
+            "--defer requires review access"
+        );
+        let mut receipt = super::changeset::Receipt::default();
         let tool = app.tool;
         let workspace = match app.mode {
             Mode::Ro => ReadOnly::wrap(Arc::new(app.grant)),
             Mode::Scratch => ReadOnly::scratch(Arc::new(app.grant)),
+            Mode::Review if defer => receipt.capture(
+                self.config,
+                self.root.join(&tool.workspace),
+                app.grant,
+                Some(super::changeset::Approval {
+                    project: self.root,
+                    name: name.to_owned(),
+                    token,
+                }),
+            )?,
             Mode::Review => {
                 ensure!(
                     std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
@@ -482,11 +510,13 @@ impl Profile {
         })
         .export_on_success()
         .with_control_limit(limits.control_mib);
-        execute_vm(
+        let result = execute_vm(
             &vm,
             &argv,
             vec![(tool.workspace, Handler::Workspace(workspace))],
-        )
+        );
+        receipt.report();
+        result
     }
 }
 
