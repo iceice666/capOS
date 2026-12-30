@@ -3,6 +3,7 @@ name = "capos"
 description = "Host for capOS programs: runs a Wasm component whose only way out is the handlers it was given"
 version.workspace = true
 edition.workspace = true
+license-file.workspace = true
 
 [dependencies]
 anyhow = "1"

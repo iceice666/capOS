@@ -8,6 +8,7 @@ default-members = ["crates/host", "crates/script"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 capos-script = { path = "crates/script" }
