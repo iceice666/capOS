@@ -179,6 +179,7 @@ fn check_shell(tools: Option<tools::DevTools>, command: &'static str) {
         binary: binary(None).unwrap(),
         settings: settings::render(&check.route.base_url(), false, None).unwrap(),
         tools,
+        socket_tests: None,
         streams: Streams {
             pipe: false,
             tty: false,

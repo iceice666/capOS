@@ -482,7 +482,12 @@ impl Profile {
         Ok(ExitCode::SUCCESS)
     }
 
-    fn approval(&self) -> Result<String> {
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub(crate) fn approval(&self) -> Result<String> {
         let token = fs::read_to_string(active(&self.config, &self.root))
             .context("project is not approved")?;
         ensure!(

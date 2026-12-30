@@ -16,6 +16,9 @@ use capos::handlers::vm::Interrupts;
 
 use super::Streams;
 
+pub(crate) mod socket_tests;
+pub(crate) mod test_mcp;
+mod test_runner;
 mod tty;
 
 // Nix packages often use a shell wrapper and an executable in separate store paths.

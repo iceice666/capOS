@@ -1059,3 +1059,113 @@ fn approved_cli_names_shadow_installed_tools_and_recheck_authorization() {
     f.authorize();
     rejected(activate(), "exists in PATH");
 }
+
+#[test]
+fn socket_tests_require_private_approved_tools() {
+    let f = Fixture::new();
+    let catalog = f.private.join("catalog.toml");
+    let initial = fs::read_to_string(&catalog).unwrap();
+    for key in ["codex", "claude"] {
+        fs::write(f.root.join("capos.toml"), format!("{key} = ['test']\n")).unwrap();
+        fs::write(
+            &catalog,
+            format!(
+                "[{key}.test]\ncommand='{key}'\nbinary={:?}\ntty=false\nsocket_tests=true\n{}",
+                f.binary,
+                if key == "codex" {
+                    "subscription=true\nreview=false"
+                } else {
+                    ""
+                }
+            ),
+        )
+        .unwrap();
+        let result = f.cli().arg("plan").output().unwrap();
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("socket_tests"),
+            "{result:?}"
+        );
+    }
+    fs::write(&catalog, initial).unwrap();
+    fs::write(
+        f.root.join("capos.toml"),
+        "codex=['review']\nsocket_tests=true\n",
+    )
+    .unwrap();
+    rejected(f.cli().arg("plan").output().unwrap(), "socket_tests");
+}
+
+#[test]
+#[ignore = "requires CAPOS_CODEX_TOOLS and macOS Seatbelt"]
+fn socket_tests_expose_only_a_request_bridge_to_both_clients() {
+    let f = Fixture::new();
+    let bundle = PathBuf::from(std::env::var_os("CAPOS_CODEX_TOOLS").unwrap());
+    let claude = f.tmp.path().join("claude");
+    let bridge = r#"
+request='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cargo_test","arguments":{"args":["--test","proxy"]}}}'
+answer=$(echo "$request" | '@CLI@' test-mcp "$socket")
+case "$answer" in *'socket tests disabled during --check'*) ;; *) echo "$answer" >&2; exit 23;; esac
+"#.replace("@CLI@",env!("CARGO_BIN_EXE_capos"));
+    let codex_client = CLIENT.replace(
+        "echo revised > notes",
+        &format!(
+            r#"
+socket=$(/usr/bin/sed -n 's/^args = \["test-mcp", "\(.*\)"\]$/\1/p' "$CODEX_HOME/config.toml")
+test -n "$socket"
+/usr/bin/grep -Fq 'tools.cargo_test.approval_mode = "approve"' "$CODEX_HOME/config.toml"
+{bridge}"#
+        ),
+    );
+    let claude_client = CLAUDE_CLIENT.replace(
+        "test \"$1\" = --safe-mode",
+        &format!(
+            r#"
+test "$1" = --restricted
+test ! -e CLAUDE.md && test ! -e .mcp.json
+case " $* " in *' --tools Read,Glob,Grep '*) ;; *) exit 24;; esac
+for arg in "$@"; do
+    case "$arg" in
+        *tests.sock*) socket=${{arg#*'"test-mcp","'}}; socket=${{socket%%'"'*}} ;;
+    esac
+done
+{bridge}"#
+        ),
+    );
+    fs::write(&f.binary, codex_client).unwrap();
+    fs::write(&claude, claude_client).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        f.root.join("capos.toml"),
+        "codex=['review']\nclaude=['read']\n",
+    )
+    .unwrap();
+    fs::write(f.root.join("CLAUDE.md"), "untrusted").unwrap();
+    fs::write(f.root.join(".mcp.json"), "untrusted").unwrap();
+    let catalog = f.private.join("catalog.toml");
+    let policy = fs::read_to_string(&catalog).unwrap();
+    fs::write(
+        catalog,
+        format!(
+            r#"{policy}
+socket_tests=true
+[codex.review.tools]
+bundle={bundle:?}
+[claude.read]
+command='claude'
+binary={claude:?}
+tty=false
+socket_tests=true
+[claude.read.tools]
+bundle={bundle:?}
+"#
+        ),
+    )
+    .unwrap();
+    let plan = f.authorize();
+    assert_eq!(plan.matches("socket_tests=true").count(), 2);
+    for (client, profile) in [("codex", "review"), ("claude", "read")] {
+        f.ok(&[client, "--profile", profile, "--check"]);
+    }
+    f.assert_no_changes();
+}

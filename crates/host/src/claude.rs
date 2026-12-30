@@ -36,6 +36,9 @@ pub struct Options {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[arg(long, hide = true, requires = "profile")]
     activation: Option<String>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[arg(skip)]
+    socket_tests: Option<crate::native::socket_tests::SocketTests>,
     /// Linux guest binary (or CAPOS_CLAUDE_BIN). With --native, trusted host CLI (default PATH).
     #[arg(long)]
     binary: Option<PathBuf>,
@@ -87,11 +90,20 @@ impl Options {
                 "Claude profiles accept only one prompt that does not begin with '-'"
             );
             let root = self.project.unwrap_or_else(|| ".".into());
-            let (preset, project) =
-                profile::Profile::load(config, root)?.claude(name, self.activation.as_deref())?;
+            let (preset, approval) = profile::Profile::load(config.clone(), root)?
+                .claude(name, self.activation.as_deref())?;
+            if preset.socket_tests {
+                self.socket_tests = Some(crate::native::socket_tests::SocketTests {
+                    agent: "Claude",
+                    config,
+                    approval: approval.clone(),
+                    tools: preset.tools.context("missing socket test tools")?,
+                    check: self.check,
+                });
+            }
             self.native = true;
             self.binary = Some(preset.binary);
-            self.project = Some(project);
+            self.project = Some(approval.project);
             self.streams.tty = preset.tty && !self.check;
             self.max_requests = preset.max_requests;
             self.limits.timeout = Some(preset.timeout);

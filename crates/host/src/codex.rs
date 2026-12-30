@@ -18,6 +18,7 @@ use capos::handlers::vm::{Interrupts, WorkspaceCopy};
 use capos::handlers::{Error, ExecResult, Executor, Handler, HandlerSet, Outcome, Workspace};
 
 use super::changeset::NativeReview;
+use super::native::socket_tests::{Broker, SocketTests};
 use super::native::{self, Sandbox};
 use super::profile::Profile;
 use super::{Streams, execute_vm};
@@ -155,6 +156,7 @@ struct Codex {
     binary: PathBuf,
     settings: String,
     tools: Option<tools::DevTools>,
+    socket_tests: Option<SocketTests>,
     streams: Streams,
     timeout: Duration,
     idle_timeout: Option<Duration>,
@@ -163,12 +165,22 @@ struct Codex {
 }
 
 pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
+    let mut socket_tests = None;
     let mut inherit_git_config = false;
     let mut export_commits = false;
     let (binary, project, approval, tools) = if let Some(name) = options.profile {
         let root = options.project.unwrap_or_else(|| ".".into());
         let (profile, approval) =
             Profile::load(config.clone(), root)?.codex(&name, options.activation.as_deref())?;
+        if profile.socket_tests {
+            socket_tests = Some(SocketTests {
+                agent: "Codex",
+                config: config.clone(),
+                approval: approval.clone(),
+                tools: profile.tools.clone().context("missing socket test tools")?,
+                check: options.check,
+            });
+        }
         options.subscription = profile.subscription;
         options.inherit_config = profile.inherit_config;
         options.review = profile.review;
@@ -240,6 +252,7 @@ pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
         binary,
         settings: settings::render(&base_url, options.inherit_config, project.as_deref())?,
         tools,
+        socket_tests,
         streams,
         timeout: Duration::from_secs(options.timeout.unwrap_or(600)),
         idle_timeout: (options.tty && options.timeout.is_none())
@@ -376,13 +389,26 @@ impl Codex {
         let home = scratch.join("home");
         let config = home.join(".codex");
         fs::create_dir_all(&config)?;
-        fs::write(config.join("config.toml"), &self.settings)?;
         let mut sandbox = Sandbox::new(root, &self.binary, destination.clone(), READ_DENIAL)?;
+        let broker = self
+            .socket_tests
+            .as_ref()
+            .map(|tests| Broker::start(tests, &mut sandbox, root))
+            .transpose()?;
+        let mut settings = self.settings.clone();
+        if let Some(broker) = &broker {
+            settings.push_str(&broker.codex()?);
+        }
+        fs::write(config.join("config.toml"), settings)?;
         sandbox.idle_timeout = self.idle_timeout;
         sandbox.policy.push_str(POLICY);
         if let Some(tools) = &self.tools {
             tools.configure(&mut sandbox, &scratch)?;
-            fs::write(config.join("AGENTS.md"), include_str!("codex/tools.md"))?;
+            let mut guidance = include_str!("codex/tools.md").to_owned();
+            if broker.is_some() {
+                guidance.push_str("For tests needing sockets, request one offline run via the capos cargo_test MCP tool. Supply args after cargo test. Only the user may approve. Never retry a denied request without asking.\n");
+            }
+            fs::write(config.join("AGENTS.md"), guidance)?;
         }
         if let Some(helper) = code_mode_host(&self.binary) {
             native::parameter(&mut sandbox.cmd, "CODE_MODE_HOST", &helper)?;

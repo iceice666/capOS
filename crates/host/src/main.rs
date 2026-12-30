@@ -41,6 +41,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Unprivileged stdio bridge to an already running native session.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[command(hide = true)]
+    TestMcp { socket: PathBuf },
     /// Lists every host function a component imports.
     Inspect { component: PathBuf },
     /// Checks that CHILD imports nothing that PARENT does not.
@@ -294,6 +298,11 @@ fn real_main() -> Result<ExitCode> {
     }
     let engine = || runtime::engine().map_err(|e| anyhow!("cannot start the engine: {e:#}"));
     match cli.command {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        Command::TestMcp { socket } => {
+            native::test_mcp::serve(&socket)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Inspect { component } => {
             let engine = engine()?;
             for function in &manifest(&engine, &component)?.0 {

@@ -2,6 +2,7 @@
 //! choose executables, authentication, preferences and export policy.
 use super::*;
 use crate::changeset::Approval;
+use crate::codex::tools::DevTools;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,7 +16,9 @@ pub(crate) struct CodexProfile {
     pub inherit_git_config: bool,
     #[serde(default)]
     pub export_commits: bool,
-    pub tools: Option<crate::codex::tools::DevTools>,
+    pub tools: Option<DevTools>,
+    #[serde(default)]
+    pub socket_tests: bool,
     pub review: bool,
     pub tty: bool,
     pub model: Option<String>,
@@ -35,6 +38,9 @@ pub(crate) struct ClaudeProfile {
     pub binary: PathBuf,
     pub tty: bool,
     pub max_requests: Option<u32>,
+    pub tools: Option<DevTools>,
+    #[serde(default)]
+    pub socket_tests: bool,
     #[serde(default = "default_timeout")]
     pub timeout: u64,
 }
@@ -125,20 +131,41 @@ impl Preset for CodexProfile {
         if let Some(helper) = crate::codex::code_mode_host(&self.binary) {
             trusted(hash, root, &helper, false)?;
         }
+        ensure!(
+            !self.socket_tests || self.tools.is_some(),
+            "socket_tests requires a Codex tools bundle"
+        );
         if let Some(tools) = &mut self.tools {
-            tools.bundle = trusted(hash, root, &tools.bundle, true)?;
-            if let Some(vendor) = &mut tools.vendor {
-                *vendor = trusted(hash, root, vendor, true)?;
-            }
-            tools.validate()?;
+            resolve_tools(tools, hash, root)?;
         }
         Ok(&self.command)
     }
 }
 
+fn resolve_tools(tools: &mut DevTools, hash: &mut Sha256, root: &Path) -> Result<()> {
+    tools.bundle = trusted(hash, root, &tools.bundle, true)?;
+    if let Some(vendor) = &mut tools.vendor {
+        *vendor = trusted(hash, root, vendor, true)?;
+    }
+    tools.validate()
+}
+
+fn plan_socket_tests() {
+    println!(
+        "  socket_tests=true | MCP cargo_test | confirm each run | separate sandbox, 300 s | temporary Unix sockets and localhost TCP including host services | wildcard listeners possible | detached processes may persist | test output visible to inference"
+    );
+}
+
 impl Preset for ClaudeProfile {
     fn resolve(&mut self, hash: &mut Sha256, root: &Path) -> Result<&str> {
         self.binary = executable(hash, root, &self.binary, self.timeout, self.max_requests)?;
+        ensure!(
+            self.socket_tests == self.tools.is_some(),
+            "Claude socket_tests and a tools bundle must be enabled together"
+        );
+        if let Some(tools) = &mut self.tools {
+            resolve_tools(tools, hash, root)?;
+        }
         Ok(&self.command)
     }
 }
@@ -149,6 +176,13 @@ impl ClaudeProfile {
             "Claude {id} as {}  native macOS  {:?}",
             self.command, self.binary
         );
+        if let Some(tools) = &self.tools {
+            plan_socket_tests();
+            println!(
+                "  Claude --restricted, strict MCP | test runner only: tools {:?}, Cargo sources {:?}",
+                tools.bundle, tools.vendor
+            );
+        }
         println!(
             "  filtered project copy | Read,Glob,Grep | discard changes | tty={} | timeout={} s | max_requests={}",
             self.tty,
@@ -169,6 +203,9 @@ impl CodexProfile {
             self.command, self.binary
         );
         if let Some(tools) = &self.tools {
+            if self.socket_tests {
+                plan_socket_tests();
+            }
             if self.export_commits {
                 println!(
                     "  export_commits=true | read host branch and HEAD | save commit authors, messages and intermediate versions | apply updates branch and index after review"
@@ -223,13 +260,20 @@ impl Profile {
         mut self,
         name: &str,
         activation: Option<&str>,
-    ) -> Result<(ClaudeProfile, PathBuf)> {
-        self.check_activation(activation)?;
+    ) -> Result<(ClaudeProfile, Approval)> {
+        let token = self.check_activation(activation)?;
         let preset = self
             .claude
             .remove(name)
             .context("Claude profile not requested by this project")?;
-        Ok((preset, self.root))
+        Ok((
+            preset,
+            Approval {
+                project: self.root,
+                name: name.into(),
+                token,
+            },
+        ))
     }
 
     pub(crate) fn codex(

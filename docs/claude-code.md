@@ -6,9 +6,13 @@
 
 ## 從專案直接執行 Claude
 
-按照 [direnv 和私人 catalog 設定](codex.md#用-profile-直接啟動) 核准本專案後，確認 `command -v claude` 指向 capOS 私人啟用目錄。執行 `claude` 即使用 `capos claude --profile read`。原生 profile 將已套用 .gitignore 及[憑證排除清單](codex.md#隔離範圍)的專案副本提供給 Claude，僅開啟 Read、Glob、Grep，結束後丟棄變更。可在私人 catalog 中限制 `timeout` 和 `max_requests`。
+按照 [direnv 和私人 catalog 設定](codex.md#用-profile-直接啟動) 核准本專案後，確認 `command -v claude` 指向 capOS 私人啟用目錄。執行 `claude` 即使用 `capos claude --profile read`。原生 profile 將已套用 .gitignore 及[憑證排除清單](codex.md#隔離範圍)的專案副本提供給 Claude，預設僅開啟 Read、Glob、Grep，結束後丟棄變更。可在私人 catalog 中限制 `timeout` 和 `max_requests`。
 
 正式執行會開放 macOS 登入鑰匙圈，提示與專案內容可能傳給 Anthropic。要離線測試可用 `capos claude --profile read --check`，不使用鑰匙圈。離開專案後，direnv 會還原 PATH。
+
+如要[逐次核准需要 socket 的測試](codex.md#逐次核准需要-socket-的測試)，可在私人 catalog 的 `[claude.read]` 加上 `socket_tests = true`，並在 `[claude.read.tools]` 填入與 Codex 工具包相同的 `bundle` 和 `vendor` 絕對路徑，再檢查計畫並重新核准。這個選項獨立於 Codex，預設關閉。
+
+Claude Code 的 `--safe-mode` 會停用 MCP。開啟此選項後，capOS 改用 `--restricted`、空白設定來源及 `--strict-mcp-config`，停用 hooks 與斜線指令，從副本排除 `CLAUDE.md`、`CLAUDE.local.md` 和 `.mcp.json`。Claude 另取得一個 `mcp__capos__cargo_test` 工具，主機仍會逐次詢問。測試程式使用獨立的沙箱，Claude 不會取得 Bash 工具。測試輸出可能傳給 Anthropic。
 
 ## 避免雲端憑證外流
 

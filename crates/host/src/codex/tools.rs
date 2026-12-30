@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::native::{Sandbox, parameter};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DevTools {
     pub bundle: PathBuf,
@@ -73,6 +73,22 @@ pub(crate) fn git_policy(bundle: &Path) -> Result<String> {
 }
 
 impl DevTools {
+    // A Nix-built capos links libiconv. The stdio bridge inside a client
+    // without Nix access needs this library, not the tool executables.
+    pub(crate) fn bridge_libraries(&self) -> Result<String> {
+        let mut rule = String::new();
+        for path in fs::read_to_string(self.bundle.join("store-paths"))?.lines() {
+            let path = store_path(Path::new(path))?;
+            if path.contains("-libiconv-") {
+                writeln!(
+                    rule,
+                    r#"(allow file-read* file-map-executable (subpath "{path}/lib"))"#
+                )?;
+            }
+        }
+        Ok(rule)
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         policy(&self.bundle, true)?;
         for name in ["git", "cargo", "rustc", "nix", "cc"] {
@@ -88,15 +104,23 @@ impl DevTools {
     }
 
     pub(super) fn configure(&self, sandbox: &mut Sandbox<'_>, scratch: &Path) -> Result<()> {
+        self.configure_command(&mut sandbox.cmd, &mut sandbox.policy, scratch)
+    }
+
+    pub(crate) fn configure_command(
+        &self,
+        cmd: &mut std::process::Command,
+        policy_text: &mut String,
+        scratch: &Path,
+    ) -> Result<()> {
         let bin = self.bundle.join("bin");
         let cargo = scratch.join("home/.cargo");
         let build = scratch.join("build");
         fs::create_dir(&cargo)?;
         fs::create_dir(&build)?;
-        sandbox.policy.push_str(&policy(&self.bundle, true)?);
-        let cmd = &mut sandbox.cmd;
+        policy_text.push_str(&policy(&self.bundle, true)?);
         parameter(cmd, "BUILD", &build)?;
-        sandbox.policy.push_str(
+        policy_text.push_str(
             r#"
 (allow file-write* file-map-executable process-exec (subpath (param "BUILD")))
 (allow file-map-executable process-exec (subpath (param "TMP")))
@@ -105,9 +129,7 @@ impl DevTools {
         let mut config = String::from("[net]\noffline = true\n");
         if let Some(vendor) = &self.vendor {
             parameter(cmd, "VENDOR", vendor)?;
-            sandbox
-                .policy
-                .push_str("(allow file-read* (subpath (param \"VENDOR\")))\n");
+            policy_text.push_str("(allow file-read* (subpath (param \"VENDOR\")))\n");
             writeln!(
                 config,
                 "[source.crates-io]\nreplace-with = 'vendored'\n[source.vendored]\ndirectory = '{}'",
