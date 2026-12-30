@@ -178,6 +178,62 @@ review = true
             );
         }
     }
+
+    fn git(&self, args: &[&str]) -> String {
+        let bundle = PathBuf::from(std::env::var_os("CAPOS_CODEX_TOOLS").unwrap());
+        let result = self
+            .command(&bundle.join("bin/git"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "git {args:?}: {result:?}");
+        String::from_utf8(result.stdout).unwrap().trim_end().into()
+    }
+
+    fn export_history(&self, script: &str) -> String {
+        let bundle = PathBuf::from(std::env::var_os("CAPOS_CODEX_TOOLS").unwrap())
+            .canonicalize()
+            .unwrap();
+        fs::write(
+            self.tmp.path().join("home/.gitconfig"),
+            "[user]\nname = Host Reviewer\nemail = host@example.invalid\n",
+        )
+        .unwrap();
+        self.git(&["init", "-q", "--template=", "-b", "host-branch"]);
+        fs::write(self.root.join("unrelated"), "tracked\n").unwrap();
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "-qm", "host initial"]);
+        // The filtered sandbox baseline includes these private working edits.
+        fs::write(self.root.join("unrelated"), "local edit\n").unwrap();
+        fs::write(self.root.join("untracked"), "local addition\n").unwrap();
+        fs::write(
+            &self.binary,
+            format!(
+                r#"{CLIENT}
+git config user.name 'Sandbox Author'
+git config user.email sandbox@example.invalid
+export GIT_AUTHOR_DATE='1609459200 +0800'
+git commit -qm 'first revision' -m 'Keep the body.' -- notes
+{script}
+"#
+            ),
+        )
+        .unwrap();
+        let policy = self.private.join("catalog.toml");
+        let original = fs::read_to_string(&policy).unwrap();
+        fs::write(
+            policy,
+            format!(
+                "{original}export_commits = true\n[codex.review.tools]\nbundle = \"{}\"\n",
+                bundle.display()
+            ),
+        )
+        .unwrap();
+        self.authorize();
+        self.ok(&["codex", "--profile", "review", "--check"]);
+        self.ok(&["diff", "latest"])
+    }
 }
 
 fn rejected(output: Output, reason: &str) {
@@ -227,6 +283,399 @@ fn offline_profile_stages_the_project_and_binds_reviews_to_approval() {
         "approval changed",
     );
     f.ok(&["discard", id]);
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn git_preferences_only_reach_an_approved_opt_in_session() {
+    let bundle = PathBuf::from(std::env::var_os("CAPOS_CODEX_TOOLS").unwrap())
+        .canonicalize()
+        .unwrap();
+    let f = Fixture::new();
+    let home = f.tmp.path().join("home");
+    let host = home.join(".gitconfig");
+    let xdg = home.join(".config/git/config");
+    let fallback = "[user]\nemail = fallback@example.invalid\n[pull]\nrebase = true\n";
+    fs::create_dir_all(xdg.parent().unwrap()).unwrap();
+    fs::write(&xdg, fallback).unwrap();
+    let settings = r#"[user]
+    name = "Ada \"Sandbox\" Lee"
+    email = ada@example.invalid
+    signingKey = host-only-key
+[init]
+    defaultBranch = development
+[core]
+    hooksPath = /host-only-hooks
+[credential]
+    helper = host-only-helper
+[include]
+    path = ~/.host-only
+[alias]
+    run = !echo host-only
+[commit]
+    gpgSign = true
+[gpg]
+    program = host-only-gpg
+[remote "origin"]
+    url = https://host-only.invalid/project
+"#;
+    fs::write(&host, settings).unwrap();
+    fs::write(
+        home.join(".host-only"),
+        "[user]\nname = host-only-include\n",
+    )
+    .unwrap();
+    let repo = f.root.join(".git");
+    fs::create_dir(&repo).unwrap();
+    let local = "[user]\nname = host-only-project\n";
+    fs::write(repo.join("config"), local).unwrap();
+    let policy = f.private.join("catalog.toml");
+    let original = fs::read_to_string(&policy).unwrap();
+    for inherit in [false, true] {
+        let expected = if inherit {
+            r#"
+test "$(git config --get user.name)" = 'Ada "Sandbox" Lee'
+test "$(git config --get user.email)" = ada@example.invalid
+test "$(git config --get init.defaultBranch)" = development
+test "$(git config --get pull.rebase)" = true
+git commit -qm reviewed -- notes
+test "$(git log -1 --format='%an <%ae>')" = 'Ada "Sandbox" Lee <ada@example.invalid>'
+git diff --exit-code HEAD
+"#
+        } else {
+            r#"
+for key in user.name user.email init.defaultBranch pull.rebase; do
+    if git config --get "$key"; then exit 11; fi
+done
+"#
+        };
+        let script = format!(
+            r#"{CLIENT}
+test "$(git log -1 --format='%an <%ae>')" = 'capOS <capos@localhost>'
+for key in core.hooksPath credential.helper include.path alias.run user.signingKey commit.gpgSign gpg.program remote.origin.url; do
+    if git config --get "$key"; then exit 12; fi
+done
+{expected}"#
+        );
+        fs::write(&f.binary, script).unwrap();
+        let opt_in = if inherit {
+            "inherit_git_config = true"
+        } else {
+            ""
+        };
+        let catalog = format!(
+            "{original}{opt_in}\n[codex.review.tools]\nbundle = \"{}\"\n",
+            bundle.display()
+        );
+        fs::write(&policy, &catalog).unwrap();
+        let plan = f.authorize();
+        assert!(
+            plan.contains(&format!("inherit_git_config={inherit}")),
+            "{plan}"
+        );
+        for private in [
+            "Ada",
+            "ada@example.invalid",
+            "fallback@example.invalid",
+            "host-only",
+        ] {
+            assert!(!plan.contains(private), "{plan}");
+        }
+        let log = f.ok(&["codex", "--profile", "review", "--check"]);
+        assert!(log.contains("capos-inference-ok"), "{log}");
+        let diff = f.ok(&["diff", "latest"]);
+        assert!(
+            diff.contains("+revised") && !diff.contains(".git"),
+            "{diff}"
+        );
+        assert_eq!(
+            fs::read_to_string(f.root.join("notes")).unwrap(),
+            "original\n"
+        );
+        assert_eq!(fs::read_to_string(&host).unwrap(), settings);
+        assert_eq!(fs::read_to_string(&xdg).unwrap(), fallback);
+        assert_eq!(fs::read_to_string(&policy).unwrap(), catalog);
+        assert_eq!(fs::read_to_string(repo.join("config")).unwrap(), local);
+        assert!(!repo.join("HEAD").exists());
+    }
+}
+
+#[test]
+fn git_preferences_require_approved_development_tools() {
+    let f = Fixture::new();
+    let path = f.private.join("catalog.toml");
+    let catalog = fs::read_to_string(&path).unwrap();
+    fs::write(path, format!("{catalog}inherit_git_config = true\n")).unwrap();
+    rejected(f.cli().arg("plan").output().unwrap(), "inherit_git_config");
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn history_replays_commits_and_keeps_uncommitted_edits_separate() {
+    let f = Fixture::new();
+    let diff = f.export_history(
+        r#"
+echo second > notes
+git commit -qm 'second revision' -- notes
+echo unfinished > notes
+"#,
+    );
+    for detail in [
+        "Sandbox Author",
+        "first revision",
+        "second revision",
+        "notes",
+        "+revised",
+        "+second",
+        "+unfinished",
+    ] {
+        assert!(diff.contains(detail), "missing {detail}: {diff}");
+    }
+    let apply = || f.cli().args(["apply", "latest"]).output().unwrap();
+    assert!(!apply().status.success(), "interactive consent required");
+    let log = terminal(f.cli().args(["apply", "latest"]), "allow?", b"n\n", 2);
+    assert!(log.contains("not approved"), "{log}");
+    assert_eq!(f.ok(&["diff", "latest"]), diff);
+    assert_eq!(f.git(&["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(
+        fs::read_to_string(f.root.join("notes")).unwrap(),
+        "original\n"
+    );
+    let log = terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 0);
+    assert!(
+        log.contains("first revision") && log.contains("second revision"),
+        "{log}"
+    );
+    assert_eq!(f.git(&["branch", "--show-current"]), "host-branch");
+    assert_eq!(
+        f.git(&["log", "--format=%s", "--reverse"]),
+        "host initial\nfirst revision\nsecond revision"
+    );
+    assert_eq!(
+        f.git(&["log", "-2", "--format=%an <%ae> %at %ai"]),
+        "Sandbox Author <sandbox@example.invalid> 1609459200 2021-01-01 08:00:00 +0800\nSandbox Author <sandbox@example.invalid> 1609459200 2021-01-01 08:00:00 +0800"
+    );
+    assert_eq!(
+        f.git(&["log", "-1", "--format=%B", "HEAD^"]),
+        "first revision\n\nKeep the body."
+    );
+    assert_eq!(f.git(&["show", "HEAD^:notes"]), "revised");
+    assert_eq!(f.git(&["show", "HEAD:notes"]), "second");
+    assert_eq!(f.git(&["show", "HEAD:unrelated"]), "tracked");
+    assert_eq!(f.git(&["diff", "--cached", "--exit-code"]), "");
+    assert_eq!(
+        f.git(&["status", "--porcelain"]),
+        " M notes\n M unrelated\n?? untracked"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("notes")).unwrap(),
+        "unfinished\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("unrelated")).unwrap(),
+        "local edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("untracked")).unwrap(),
+        "local addition\n"
+    );
+    f.assert_no_changes();
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn history_refuses_moved_head_without_consuming_the_export() {
+    let f = Fixture::new();
+    let diff = f.export_history("");
+    // Switching to a different branch at the same object ID must also fail.
+    let base = f.git(&["rev-parse", "HEAD"]);
+    f.git(&["branch", "other-branch"]);
+    f.git(&["symbolic-ref", "HEAD", "refs/heads/other-branch"]);
+    terminal(
+        f.cli().args(["apply", "latest", "--commits"]),
+        "",
+        b"y\n",
+        2,
+    );
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), base);
+    assert_eq!(f.git(&["branch", "--show-current"]), "other-branch");
+    f.git(&["symbolic-ref", "HEAD", "refs/heads/host-branch"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "host advanced"]);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    terminal(
+        f.cli().args(["apply", "latest", "--commits"]),
+        "",
+        b"y\n",
+        2,
+    );
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        fs::read_to_string(f.root.join("notes")).unwrap(),
+        "original\n"
+    );
+    assert_eq!(f.ok(&["diff", "latest"]), diff);
+    terminal(
+        f.cli().args(["apply", "latest", "--files-only"]),
+        "allow?",
+        b"y\n",
+        0,
+    );
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        fs::read_to_string(f.root.join("notes")).unwrap(),
+        "revised\n"
+    );
+    f.assert_no_changes();
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn history_does_not_commit_existing_host_edits() {
+    let f = Fixture::new();
+    let diff = f.export_history(
+        "echo updated >> unrelated\ngit commit -qm 'also edited locally' -- unrelated",
+    );
+    assert!(diff.contains("also edited locally"));
+    let log = terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 2);
+    assert!(log.contains("overlaps a host edit"), "{log}");
+    assert_eq!(f.git(&["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(
+        fs::read_to_string(f.root.join("unrelated")).unwrap(),
+        "local edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("notes")).unwrap(),
+        "original\n"
+    );
+    assert_eq!(f.ok(&["diff", "latest"]), diff);
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn history_refuses_a_staged_host_edit_and_leaves_the_index_intact() {
+    let f = Fixture::new();
+    let diff = f.export_history("");
+    f.git(&["add", "--", "unrelated"]);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let index = f.root.join(".git/index");
+    let staged = fs::read(&index).unwrap();
+    let log = terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 2);
+    assert!(log.contains("staged"), "{log}");
+    assert_eq!(fs::read(index).unwrap(), staged);
+    assert!(!f.root.join(".git/index.lock").exists());
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(f.git(&["show", ":unrelated"]), "local edit");
+    assert_eq!(
+        fs::read_to_string(f.root.join("notes")).unwrap(),
+        "original\n"
+    );
+    assert_eq!(f.ok(&["diff", "latest"]), diff);
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn history_replays_executable_binary_additions_and_deletions_without_host_hooks() {
+    let f = Fixture::new();
+    let diff = f.export_history(
+        r#"
+printf '\000raw\377\012' > 'tool binary'
+chmod +x 'tool binary'
+git add -- 'tool binary'
+git rm -q -- notes
+git commit -qm 'replace notes with a binary'
+"#,
+    );
+    assert!(
+        diff.contains("tool binary") && diff.contains("100755"),
+        "{diff}"
+    );
+    let hooks = f.root.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    for name in [
+        "pre-commit",
+        "post-commit",
+        "post-index-change",
+        "reference-transaction",
+    ] {
+        let hook = hooks.join(name);
+        fs::write(&hook, "#!/bin/sh\n: > \"$0.ran\"\nexit 1\n").unwrap();
+        fs::set_permissions(hook, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 0);
+    assert_eq!(fs::read_dir(hooks).unwrap().count(), 4, "host hook ran");
+    assert_eq!(f.git(&["show", "HEAD^:notes"]), "revised");
+    assert_eq!(f.git(&["ls-tree", "HEAD", "--", "notes"]), "");
+    assert!(!f.root.join("notes").exists());
+    let tool = f.root.join("tool binary");
+    assert_eq!(fs::read(&tool).unwrap(), b"\0raw\xff\n");
+    assert_ne!(tool.metadata().unwrap().permissions().mode() & 0o100, 0);
+    assert_eq!(
+        f.git(&[
+            "ls-tree",
+            "--format=%(objectmode)",
+            "HEAD",
+            "--",
+            "tool binary"
+        ]),
+        "100755"
+    );
+    assert_eq!(
+        f.git(&["rev-parse", "HEAD:tool binary"]),
+        f.git(&["hash-object", "--no-filters", "--", "tool binary"])
+    );
+    assert_eq!(f.git(&["diff", "--cached", "--exit-code"]), "");
+    f.assert_no_changes();
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn history_rejects_hidden_intermediate_files_and_retains_the_final_diff() {
+    let f = Fixture::new();
+    let diff = f.export_history(
+        r#"
+echo host-only-content > .env.local
+git add --force -- .env.local
+git commit -qm 'hidden intermediate file'
+git rm -q -- .env.local
+git commit -qm 'erase intermediate file'
+"#,
+    );
+    assert!(diff.contains("+revised"), "{diff}");
+    assert!(
+        !diff.contains("host-only-content") && !diff.contains("first revision"),
+        "{diff}"
+    );
+    rejected(
+        f.cli()
+            .args(["apply", "latest", "--commits"])
+            .output()
+            .unwrap(),
+        "no Git commits",
+    );
+    assert_eq!(f.ok(&["diff", "latest"]), diff);
+    assert_eq!(f.git(&["rev-list", "--count", "HEAD"]), "1");
+    assert!(!f.root.join(".env.local").exists());
+}
+
+#[test]
+#[ignore = "requires the approved Nix bundle in CAPOS_CODEX_TOOLS"]
+fn history_keeps_intermediate_edits_when_the_final_tree_matches_the_baseline() {
+    let f = Fixture::new();
+    let diff = f.export_history(
+        r#"
+echo original > notes
+git commit -qm 'revert revision' -- notes
+"#,
+    );
+    for detail in ["first revision", "revert revision", "+revised", "-revised"] {
+        assert!(diff.contains(detail), "{diff}");
+    }
+    let initial = f.git(&["rev-parse", "HEAD^{tree}"]);
+    terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 0);
+    assert_eq!(f.git(&["rev-parse", "HEAD^{tree}"]), initial);
+    assert_eq!(f.git(&["rev-list", "--count", "HEAD"]), "3");
+    assert_eq!(f.git(&["show", "HEAD^:notes"]), "revised");
+    f.assert_no_changes();
 }
 
 #[test]

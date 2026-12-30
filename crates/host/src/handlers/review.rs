@@ -90,6 +90,18 @@ fn compare(path: &str, old: Option<&[u8]>, new: &[u8], most: usize) -> String {
     cut
 }
 
+/// Use the same preview limits for intermediate Git blobs as file exports.
+pub fn commit_diff(path: &str, old: Option<&[u8]>, new: &[u8]) -> String {
+    if new.len() as u64 > MAX_COMPARED || old.is_some_and(|b| b.len() as u64 > MAX_COMPARED) {
+        return format!(
+            "{}: too large to compare, {} bytes after edit\n",
+            shown_name(path),
+            new.len()
+        );
+    }
+    compare(path, old, new, LINES_PER_FILE)
+}
+
 /// The parts of a review, filled change by change.
 #[derive(Default)]
 struct Parts {

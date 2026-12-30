@@ -1,5 +1,7 @@
 //! Turn a native CLI's untrusted scratch tree into the same bounded archive
 //! as a deferred VM export. The live project is never a source of output.
+#[cfg(any(target_os = "macos", test))]
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Seek};
@@ -14,6 +16,55 @@ use super::stage::{Node, WorkspaceCopy, open_entry};
 use super::{Changes, Snapshot, Workspace};
 
 impl Snapshot {
+    /// The first edit to each path must start with the bytes and Git mode of
+    /// a visible file, or a genuine addition in the filtered host tree.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn check_commit_input(
+        &self,
+        path: &str,
+        before: Option<(&[u8], bool)>,
+    ) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use sha2::{Digest, Sha256};
+
+        ensure!(
+            !path.chars().any(crate::handlers::changes::hides)
+                && path.split('/').count() <= 128
+                && path.split('/').all(|name| !matches!(name, "" | "." | "..")),
+            "unsafe commit path: {path:?}"
+        );
+        let path = Path::new(path);
+        WorkspaceCopy::check_codex_root(path)?;
+        match (self.baseline.get(path), before) {
+            (Some(Node::File(mode, hash)), Some((bytes, executable))) => {
+                ensure!(
+                    (*mode & 0o100 != 0) == executable && Sha256::digest(bytes)[..] == hash[..],
+                    "commit input differs from the project copy: {path:?}"
+                );
+            }
+            (None, None) => {
+                let root = Dir::from_std_file(self.host.mount()?.dir.into());
+                super::stage::check_addition(root, &self.baseline, path)?;
+            }
+            _ => anyhow::bail!("commit input is not a visible regular file or addition: {path:?}"),
+        }
+        Ok(())
+    }
+
+    /// Check each new blob against all writes in the reviewed series, even
+    /// if it was reverted in a later commit or in the working tree.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn check_commit_file(
+        &self,
+        path: &str,
+        data: &[u8],
+        written: &BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        self.host
+            .check_commit_file(path, data, written)
+            .map_err(|why| anyhow::anyhow!("cannot export commit file {path:?}: {why}"))
+    }
+
     pub fn codex_changes(&self) -> anyhow::Result<Changes> {
         use anyhow::ensure;
 
@@ -127,6 +178,70 @@ mod tests {
 
     fn stage(project: &Path, work: &Path) -> Snapshot {
         Snapshot::capture_codex(DirWorkspace::open(project).unwrap(), project, Some(work)).unwrap()
+    }
+
+    #[test]
+    fn commit_inputs_must_match_the_filtered_baseline_and_its_ignore_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join(".gitignore"), "*.key\n/cache/\n").unwrap();
+        fs::write(project.join("src/.gitignore"), "!allow.key\n/ignored\n").unwrap();
+        fs::write(project.join("notes"), "visible").unwrap();
+        fs::write(project.join("hidden.key"), "secret").unwrap();
+        symlink("src", project.join("alias")).unwrap();
+        let snapshot = stage(&project, &work);
+        fs::write(work.join(".gitignore"), "").unwrap();
+        let check = |path: &str, before| snapshot.check_commit_input(path, before);
+        check("notes", Some((b"visible".as_slice(), false))).unwrap();
+        assert!(check("notes", Some((b"forged", false))).is_err());
+        assert!(check("notes", Some((b"visible", true))).is_err());
+        assert!(check("notes", None).is_err());
+        assert!(check("hidden.key", Some((b"secret", false))).is_err());
+        for path in ["src/allow.key", "src/new/file", "src/deep/ignored"] {
+            check(path, None).unwrap();
+        }
+        for path in [
+            "",
+            "/abs",
+            ".",
+            "a//b",
+            "a/./b",
+            "a/../b",
+            "a/",
+            "a\nname",
+            ".Git/config",
+            "nested/.env.local",
+            ".ssh/key",
+            "cache/new",
+            "src/ignored",
+            "src/new/secret.key",
+            "hidden.key",
+            "alias/new",
+            "notes/new",
+        ] {
+            assert!(check(path, None).is_err(), "{path:?}");
+        }
+        if project.join("NOTES").exists() {
+            assert!(check("NOTES", None).is_err());
+            assert!(check("SRC/new", None).is_err());
+        }
+    }
+
+    #[test]
+    fn commit_files_also_check_hooks_and_settings_in_intermediate_bare_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let snapshot = stage(&project, &tmp.path().join("work"));
+        let written = ["repo/HEAD", "repo/objects", "repo/refs"]
+            .map(String::from)
+            .into();
+        let check = |path, data| snapshot.check_commit_file(path, data, &written);
+        check("src/ordinary", b"hello").unwrap();
+        assert!(check("repo/hooks/post-checkout", b"#!/bin/sh").is_err());
+        assert!(check("repo/config", b"[core]\nfsmonitor=/bin/false\n").is_err());
     }
 
     #[test]

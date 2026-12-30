@@ -114,9 +114,18 @@ enum Command {
     /// Preview a change set by ID, or use "latest" in the current project.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Diff { id: String },
-    /// Review and apply a change set by ID, or use "latest" in the current project.
+    /// Review and apply a change set, including saved Git commits when available.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-    Apply { id: String },
+    Apply {
+        /// A change set ID or "latest" in the current project.
+        id: String,
+        /// Apply only the final file changes, discarding any saved history.
+        #[arg(long, conflicts_with = "commits")]
+        files_only: bool,
+        /// Require saved Git commits. Fail if the set contains only files.
+        #[arg(long)]
+        commits: bool,
+    },
     /// Delete a saved change set without touching its workspace.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Discard { id: String },
@@ -342,7 +351,20 @@ fn real_main() -> Result<ExitCode> {
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Diff { id } => changeset::run(cli.config_dir, id, changeset::Action::Diff),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-        Command::Apply { id } => changeset::run(cli.config_dir, id, changeset::Action::Apply),
+        Command::Apply {
+            id,
+            files_only,
+            commits,
+        } => {
+            let action = if files_only {
+                changeset::Action::FilesOnly
+            } else if commits {
+                changeset::Action::Commits
+            } else {
+                changeset::Action::Apply
+            };
+            changeset::run(cli.config_dir, id, action)
+        }
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Discard { id } => changeset::run(cli.config_dir, id, changeset::Action::Discard),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]

@@ -85,6 +85,27 @@ impl DirWorkspace {
         names(&self.place)
     }
 
+    // History can contain a write that disappears before the final export.
+    // Apply the same restrictions to that version and any implicit parents.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn check_commit_file(
+        &self,
+        path: &str,
+        data: &[u8],
+        written: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        self.no_link_on_the_way(path)?;
+        let check = Check {
+            root: &self.place_names(),
+            dir: &self.dir,
+            written,
+        };
+        for (end, _) in path.match_indices('/') {
+            check.dir(&path[..end])?;
+        }
+        check.file(path, (data.len() as u64 <= MAX_CHECKED).then_some(data))
+    }
+
     /// Makes one change. `content` gives the bytes of a file.
     fn apply(&self, change: &Change, content: &mut dyn Read, check: &Check) -> Result<(), String> {
         let path = change.path();

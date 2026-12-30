@@ -169,18 +169,58 @@ fn private_name(name: &OsStr) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b".env."))
 }
 
-impl Budget<'_> {
-    fn ignored(&self, path: &Path, is_dir: bool) -> bool {
-        // The nearest matching rule wins, including a negation. We never
-        // enter ignored directories, so a child cannot resurrect its parent.
-        self.rules
-            .iter()
-            .rev()
-            .map(|rules| rules.matched(path, is_dir))
-            .find(|matched| !matched.is_none())
-            .is_some_and(|matched| matched.is_ignore())
-    }
+fn ignored(rules: &[Gitignore], path: &Path, is_dir: bool) -> bool {
+    // The nearest matching rule wins, including a negation. We never
+    // enter ignored directories, so a child cannot resurrect its parent.
+    rules
+        .iter()
+        .rev()
+        .map(|rules| rules.matched(path, is_dir))
+        .find(|matched| !matched.is_none())
+        .is_some_and(|matched| matched.is_ignore())
+}
 
+/// Check a path that may only exist in an intermediate commit. Use ignore
+/// rules from the host grant, including when the guest edited .gitignore.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn check_addition(root: Dir, baseline: &Tree, path: &Path) -> anyhow::Result<()> {
+    let mut parent = Some(root);
+    let mut relative = PathBuf::new();
+    let mut rules = Vec::new();
+    for name in path {
+        if let Some(dir) = &parent
+            && let Some(matcher) = read_rules(dir, &relative)?
+        {
+            rules.push(matcher);
+        }
+        relative.push(name);
+        anyhow::ensure!(
+            !ignored(&rules, &relative, relative != path),
+            "commit path is ignored by the host: {relative:?}"
+        );
+        if let Some(dir) = parent.take() {
+            match baseline.get(&relative) {
+                Some(Node::Directory(dev, ino, _)) if relative != path => {
+                    let entry = open_entry(&dir, &CString::new(name.as_bytes())?)?;
+                    let meta = entry.metadata()?;
+                    anyhow::ensure!(
+                        meta.is_dir() && (meta.dev(), meta.ino()) == (*dev, *ino),
+                        "commit directory changed: {relative:?}"
+                    );
+                    parent = Some(Dir::from_std_file(entry));
+                }
+                // A differently cased name may be absent from the snapshot
+                // map but still resolve to an existing file or directory.
+                None if matches!(dir.symlink_metadata(name), Err(e) if e.kind() == io::ErrorKind::NotFound) =>
+                    {}
+                _ => anyhow::bail!("commit path conflicts with a workspace entry: {relative:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Budget<'_> {
     fn directory(&mut self, source: &Dir, relative: &Path, depth: usize) -> io::Result<()> {
         if depth == 0 {
             return Err(io::Error::other("workspace nesting limit exceeded"));
@@ -214,7 +254,7 @@ impl Budget<'_> {
             let excluded = self.policy.exclude.contains(&name)
                 || (self.policy.exclude_gitignore && name.eq_ignore_ascii_case(".git"))
                 || (self.policy.exclude_credentials && private_name(&name))
-                || self.ignored(&dest, kind.is_dir());
+                || ignored(&self.rules, &dest, kind.is_dir());
             if excluded && self.tree.is_none() {
                 continue;
             }

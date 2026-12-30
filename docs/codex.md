@@ -103,8 +103,34 @@ vendor = "/Users/USER/.config/capos/codex-vendor"
 
 - 工具包從預設 devShell 的 `nativeBuildInputs`（含 `packages`）和 `buildInputs` 取得執行檔，另補 Git、Nix、編譯工具和 SDK。沙箱不會執行主機的 `shellHook`、匯入 direnv 環境變數或繼承主機 PATH。工具若依賴額外服務或 shell 設定，仍可能受限。
 - 在 Codex 直接跑 `just check`、`just guests` 或 `cargo test --locked -p capos-script`。Cargo 使用臨時 HOME 和獨立的 `CARGO_TARGET_DIR`，只能離線解析相依套件。沙箱可執行暫存建置產物。Nix 可執行 `nix-instantiate --parse flake.nix` 或 `nix eval --offline --expr '1+1'`，無法連線主機 daemon 或啟動 `nix develop`。
-- Git 的初始提交只包含開啟工作階段時已過濾的副本。`git diff HEAD` 可檢查這次工作階段的修改。主機歷史和遠端設定不會帶入，審閱時只匯出檔案變更。
+- Git 的初始提交只包含開啟工作階段時已過濾的副本。`git diff HEAD` 可檢查尚未提交的修改。主機歷史和遠端設定不會帶入。預設只匯出檔案變更，可依下方說明啟用提交歷史。
 - 修改 devShell、`flake.lock` 或 `Cargo.lock` 後，在主機重跑準備指令。輸出路徑改變時需重新檢查計畫並核准。請先處理舊核准下待審閱的變更集。進入目錄不會自動建置或核准新工具。
+
+### 沿用 Git 作者身分和偏好
+
+已設定 `[codex.review.tools]` 時，可在私人 catalog 的 **`[codex.review]`** 區段加上 `inherit_git_config = true`，再檢查 `capos plan` 並重新核准。這個選項預設關閉，和匯入 Codex 偏好的 `inherit_config` 分開。啟用後，Codex 能讀到你的姓名和 email，推論時可能將它們傳給 OpenAI。
+
+每次啟動時，capOS 依序讀取 `$XDG_CONFIG_HOME/git/config`（預設 `~/.config/git/config`）和 `~/.gitconfig`，相同欄位以後者為準。支援 Home Manager 指向 Nix store 的設定檔連結。只將 `user.name`、`user.email`、`init.defaultBranch`、`pull.rebase` 寫入暫存 HOME，不展開 `include` 或 `includeIf`。專案的 `.git/config`、alias、hooks、憑證、簽章金鑰和外部程式設定都不會匯入。
+
+初始快照固定使用 `capOS <capos@localhost>` 和 `main`。後續 `git commit` 使用匯入的身分，`init.defaultBranch` 只影響新建的儲存庫。
+
+### 一起匯出 Git 提交歷史
+
+在私人 catalog 的 `[codex.review]` 區段加入 `export_commits = true`。需要 `review = true` 和 `[codex.review.tools]`。先處理舊變更集，再檢查 `capos plan`、重新核准並啟動新的 Codex。此選項與 `inherit_git_config` 獨立。
+
+在沙箱內使用 `git commit` 拆分修改，保留最初的快照，完成後用 `/exit` 離開。回到主機執行以下命令。
+
+```sh
+capos list          # 顯示提交數量、有效時間和目標路徑
+capos diff latest   # 逐筆檢查作者、訊息、差異及最後的工作區內容
+capos apply latest  # 確認後重建提交並套用其餘修改
+```
+
+- 變更集有歷史時，`apply` 預設整組套用。提交依序接到工作階段開始時的主機分支，保留作者、作者時間、訊息、內容和執行權限。初始快照不匯出。新提交的 committer 是 `capOS <capos@localhost>`，提交 ID 會改變。主機端不執行 Git hooks、不簽章、不推送。最後未提交的檔案修改留在工作區，沙箱的暫存區狀態不會搬到主機。
+- `capos apply latest --commits` 要求變更集必須有提交，適合避免意外只套用檔案。`capos apply latest --files-only` 只審閱和套用最終檔案差異，可以挑選檔案。完成後會消耗整份變更集，包含略過的歷史。若沒有淨檔案差異，請選擇套用歷史或用完整 ID 放棄。拒絕確認時會保留變更集。
+- 主機需為已有提交且使用一般 `.git` 目錄的 SHA-1 儲存庫。若分支、HEAD 或專案快照有變動，暫存區有變更，或提交碰到主機原先未提交的內容，會拒絕重建歷史。其他未提交的檔案會保留。請避免同時對主機工作區寫入。更新工作區、Git 分支和索引分步進行，磁碟錯誤或中斷可能留下部分修改，重試前先檢查 `git status` 和 `git log`。
+- 只匯出從初始快照到沙箱 HEAD 的單一路徑，最多 64 個提交、512 筆檔案編輯、編輯前後合計 16 MiB。支援一般檔案和二進位資料，檔名和提交資訊需為 UTF-8。合併、改寫初始快照、額外簽章標頭、連結或子模組變更、受排除的中間版本等情況會略過歷史並警告，仍嘗試保存可匯出的最終檔案差異。
+- **中間版本也會保存**，包括之後才移除的內容。請勿將憑證寫進提交訊息或專案檔案。提交身分與訊息由沙箱提供，請逐筆審閱。大型檔案、二進位檔案和過長的差異只有摘要或部分預覽。
 
 ## 離線驗證
 
@@ -148,7 +174,7 @@ capos apply latest
 
 `list` 列出私人目錄中的變更集，`latest` 依目前所在專案選取。每次呼叫都會重新查找，若同時有多個工作階段，建議用 `capos diff ID` 和 `capos apply ID` 指定同一份變更。放棄修改須用 `capos discard ID`，請將 `ID` 換成完整的 64 位十六進位值。
 
-變更集保存在專案外的私人目錄。第一次審閱會建立 `~/.config/capos`，既有目錄需屬於自己且權限為 0700。可用全域 `--config-dir` 指定既有的私人絕對路徑，後續動作須用同一目錄。變更集 24 小時內有效，過期後仍需主動丟棄。套用時會在終端審閱，可排除部分檔案。若可見的原始內容已變更，capOS 會拒絕套用。
+變更集保存在專案外的私人目錄。第一次審閱會建立 `~/.config/capos`，既有目錄需屬於自己且權限為 0700。可用全域 `--config-dir` 指定既有的私人絕對路徑，後續動作須用同一目錄。變更集 24 小時內有效，過期後仍需主動丟棄。套用時會在終端審閱，純檔案模式可排除部分檔案。若可見的原始內容已變更，capOS 會拒絕套用。
 
 ## 隔離範圍
 

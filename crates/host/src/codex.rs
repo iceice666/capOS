@@ -23,6 +23,8 @@ use super::profile::Profile;
 use super::{Streams, execute_vm};
 
 mod baseline;
+pub(crate) mod export;
+mod git_config;
 mod home;
 mod login;
 mod settings;
@@ -161,6 +163,8 @@ struct Codex {
 }
 
 pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
+    let mut inherit_git_config = false;
+    let mut export_commits = false;
     let (binary, project, approval, tools) = if let Some(name) = options.profile {
         let root = options.project.unwrap_or_else(|| ".".into());
         let (profile, approval) =
@@ -173,6 +177,8 @@ pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
         options.max_requests = profile.max_requests;
         options.timeout = profile.timeout;
         options.idle_timeout = profile.idle_timeout;
+        inherit_git_config = profile.inherit_git_config;
+        export_commits = profile.export_commits;
         (
             profile.binary,
             Some(approval.project.clone()),
@@ -275,6 +281,13 @@ pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
         }
         if let Some(tools) = &session.tools {
             baseline::initialize(&work, &tools.bundle)?;
+            if export_commits && let Some(review) = &mut review {
+                review.track_commits(&work, &tools.bundle);
+            }
+            if inherit_git_config {
+                git_config::install(&scratch.join("home"), &project, &tools.bundle)
+                    .context("cannot import global Git preferences")?;
+            }
         }
     } else {
         fs::create_dir(&work)?;

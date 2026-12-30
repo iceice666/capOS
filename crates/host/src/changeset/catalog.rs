@@ -40,7 +40,12 @@ impl Entry {
             ""
         };
         let target = review::shown_name(&record.target.to_string_lossy());
-        format!("{}  {warning}{status}  {target}", self.id)
+        let commits = match record.commits {
+            0 => String::new(),
+            1 => "1 commit | ".to_owned(),
+            n => format!("{n} commits | "),
+        };
+        format!("{}  {warning}{commits}{status}  {target}", self.id)
     }
 }
 
@@ -136,6 +141,8 @@ mod tests {
             approval: None,
             codex: true,
             incomplete: false,
+            commits: 0,
+            history_bytes: 0,
             baseline: String::new(),
             created,
         }

@@ -8,25 +8,31 @@ use anyhow::{Context, Result, ensure};
 
 use crate::native;
 
-// Initialize before giving the copy to any tools. Git parses project data
-// here, so grant it no network and only allow writes to the new .git.
-const POLICY: &str = r#"
+// The preference reader needs no project access. Only the baseline commands
+// get the extra rules below to read the copy and initialize its .git.
+pub(super) const GIT_POLICY: &str = r#"
 (version 1)
 (deny default)
+(deny process-fork)
+(allow process-exec (literal (param "GIT")))
 (deny file-read* (with errno 2))
 (allow sysctl-read)
-(allow file-read-metadata (literal "/private") (literal "/private/tmp")
-    (literal (param "ROOT")) (literal (param "SCRATCH")))
 (allow file-read* file-map-executable (subpath "/usr/lib") (subpath "/System"))
 (allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/urandom")
-    (literal "/dev/random") (subpath (param "WORK")))
-(allow file-write* (subpath (param "REPO")))
+    (literal "/dev/random"))
 (allow file-write-data (literal "/dev/null"))
 "#;
 
+const POLICY: &str = r#"
+(allow file-read-metadata (literal "/private") (literal "/private/tmp")
+    (literal (param "ROOT")) (literal (param "SCRATCH")))
+(allow file-read* (subpath (param "WORK")))
+(allow file-write* (subpath (param "REPO")))
+"#;
+
 pub(super) fn initialize(work: &Path, bundle: &Path) -> Result<()> {
-    let git = bundle.join("bin/git");
-    let policy = format!("{POLICY}{}", super::tools::policy(bundle)?);
+    let git = bundle.join("bin/git").canonicalize()?;
+    let policy = format!("{}{POLICY}", super::tools::git_policy(bundle)?);
     let scratch = work.parent().context("missing scratch directory")?;
     let root = scratch.parent().context("missing staging root")?;
     let repo = work.join(".git");
@@ -41,6 +47,7 @@ pub(super) fn initialize(work: &Path, bundle: &Path) -> Result<()> {
     native::isolate_descriptors()?;
     let run = |args: &[&str]| -> Result<()> {
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        native::parameter(&mut cmd, "GIT", &git)?;
         native::parameter(&mut cmd, "ROOT", root)?;
         native::parameter(&mut cmd, "SCRATCH", scratch)?;
         native::parameter(&mut cmd, "WORK", work)?;

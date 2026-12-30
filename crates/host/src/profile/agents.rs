@@ -11,6 +11,10 @@ pub(crate) struct CodexProfile {
     pub subscription: bool,
     #[serde(default)]
     pub inherit_config: bool,
+    #[serde(default)]
+    pub inherit_git_config: bool,
+    #[serde(default)]
+    pub export_commits: bool,
     pub tools: Option<crate::codex::tools::DevTools>,
     pub review: bool,
     pub tty: bool,
@@ -92,6 +96,14 @@ impl Preset for CodexProfile {
             );
         }
         ensure!(self.binary.is_absolute(), "Codex binary must be absolute");
+        ensure!(
+            !self.inherit_git_config || self.tools.is_some(),
+            "inherit_git_config requires a Codex tools bundle"
+        );
+        ensure!(
+            !self.export_commits || (self.review && self.tools.is_some()),
+            "export_commits requires review=true and a Codex tools bundle"
+        );
         if let Some(seconds) = self.idle_timeout {
             ensure!(
                 self.tty && seconds > 0,
@@ -157,6 +169,15 @@ impl CodexProfile {
             self.command, self.binary
         );
         if let Some(tools) = &self.tools {
+            if self.export_commits {
+                println!(
+                    "  export_commits=true | read host branch and HEAD | save commit authors, messages and intermediate versions | apply updates branch and index after review"
+                );
+            }
+            println!(
+                "  inherit_git_config={} (global user.name, user.email, init.defaultBranch, pull.rebase)",
+                self.inherit_git_config
+            );
             println!(
                 "  offline development tools and dependencies {:?} | run temporary builds | local Git snapshot",
                 tools.bundle

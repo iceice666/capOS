@@ -102,10 +102,13 @@ macos-codex-prepare:
 # Verify the filtered Git snapshot and run a build via Codex's real shell tool.
 [macos]
 macos-codex-tools:
-    bundle="$(nix build .#codex-tools --no-link --print-out-paths)" && \
-        CAPOS_CODEX_TOOLS="$bundle" cargo test -p capos --bin capos -- --ignored --exact --test-threads=1 \
+    bundle="$(nix build .#codex-tools --no-link --print-out-paths)" && export CAPOS_CODEX_TOOLS="$bundle" && \
+        cargo test -p capos --bin capos -- --ignored --exact --test-threads=1 \
             codex::baseline::tests::git_diff_starts_at_the_filtered_project_copy \
-            codex::tests::installed_codex_uses_the_approved_development_tools
+            codex::export::tests::exports_only_commits_after_the_baseline \
+            codex::tests::installed_codex_uses_the_approved_development_tools && \
+        cargo test -p capos --test codex_profile git_preferences_only_reach_an_approved_opt_in_session -- --ignored --exact && \
+        cargo test -p capos --test codex_profile history_ -- --ignored --test-threads=1
 
 # Test the installed macOS client with dummy credentials and no upstream.
 [macos]

@@ -19,9 +19,12 @@ use sha2::{Digest, Sha256};
 use super::profile::{self, Profile};
 
 mod catalog;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod history;
 pub use catalog::list;
 
 const HEADER_LIMIT: u64 = 64 * 1024;
+const HISTORY_LIMIT: usize = 32 * 1024 * 1024;
 const TTL: u64 = 24 * 3600;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -39,6 +42,10 @@ struct Record {
     codex: bool,
     #[serde(default)]
     incomplete: bool,
+    #[serde(default)]
+    commits: usize,
+    #[serde(default)]
+    history_bytes: usize,
     baseline: String,
     created: u64,
 }
@@ -93,6 +100,8 @@ impl Record {
 pub struct Receipt {
     id: Arc<OnceLock<String>>,
     incomplete: bool,
+    commits: usize,
+    history: Arc<[u8]>,
 }
 
 impl Receipt {
@@ -118,17 +127,21 @@ impl Receipt {
         let baseline = snapshot.fingerprint();
         let receipt = self.id.clone();
         let incomplete = self.incomplete;
+        let commits = self.commits;
+        let history = self.history.clone();
         snapshot.defer(move |archive| {
-            let mut save = || -> Result<String> {
+            let save = || -> Result<String> {
                 Record {
                     target: target.clone(),
                     approval: approval.clone(),
                     codex,
                     incomplete,
+                    commits,
+                    history_bytes: history.len(),
                     baseline: baseline.clone(),
                     created: now()?,
                 }
-                .save(&config, archive)
+                .save(&config, &mut history.as_ref().chain(archive))
             };
             let id = save().map_err(|e| Error::Failed(format!("saving changes: {e}")))?;
             receipt
@@ -146,6 +159,13 @@ impl Receipt {
                     "\ncapos: warning: session failed, saved changes may be incomplete"
                 );
             }
+            if self.commits > 0 {
+                let _ = writeln!(
+                    err,
+                    "capos: {} Git commit(s) saved for review",
+                    self.commits
+                );
+            }
             let _ = writeln!(err, "\ncapos: saved change set {id}");
         }
     }
@@ -156,6 +176,8 @@ pub struct NativeReview {
     config: PathBuf,
     target: PathBuf,
     snapshot: Snapshot,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    tracking: Option<history::Tracking>,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -168,16 +190,52 @@ impl NativeReview {
             config,
             target,
             snapshot,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            tracking: None,
         })
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn track_commits(&mut self, work: &Path, bundle: &Path) {
+        match history::Tracking::start(&self.target, work, bundle) {
+            Ok(tracking) => {
+                self.tracking = Some(tracking);
+                eprintln!("capos: tracking linear Git commits for review");
+            }
+            Err(err) => eprintln!(
+                "capos: file review only, cannot track commits: {}",
+                review::shown_name(&err.to_string())
+            ),
+        }
     }
 
     pub fn save(self, approval: Option<Approval>, incomplete: bool) -> Result<()> {
         let changes = self.snapshot.codex_changes()?;
-        if !changes.is_empty() {
-            let receipt = Receipt {
-                incomplete,
-                ..Receipt::default()
-            };
+        let receipt = Receipt {
+            incomplete,
+            ..Receipt::default()
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let receipt = if let Some(tracking) = self.tracking {
+            match tracking.finish(&self.snapshot) {
+                Ok((commits, history)) => Receipt {
+                    commits,
+                    history,
+                    ..receipt
+                },
+                Err(err) => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "capos: Git history omitted, retaining only final file edits: {}",
+                        review::shown_name(&err.to_string())
+                    );
+                    receipt
+                }
+            }
+        } else {
+            receipt
+        };
+        if !changes.is_empty() || receipt.commits > 0 {
             receipt
                 .attach(self.config, self.target, self.snapshot, approval, true)
                 .export(&changes)?;
@@ -194,6 +252,8 @@ impl NativeReview {
 pub enum Action {
     Diff,
     Apply,
+    Commits,
+    FilesOnly,
     Discard,
 }
 
@@ -215,7 +275,8 @@ fn open_set(path: &Path) -> Result<File> {
 
 fn verify(file: &mut File, id: &str) -> Result<()> {
     ensure!(
-        file.metadata()?.len() <= HEADER_LIMIT + 256 * 1024 * 1024 && digest(file)? == id,
+        file.metadata()?.len() <= HEADER_LIMIT + HISTORY_LIMIT as u64 + 256 * 1024 * 1024
+            && digest(file)? == id,
         "damaged change set"
     );
     Ok(())
@@ -225,7 +286,15 @@ fn header(reader: &mut impl BufRead) -> Result<Record> {
     let mut header = Vec::new();
     reader.take(HEADER_LIMIT).read_until(b'\n', &mut header)?;
     ensure!(header.last() == Some(&b'\n'), "invalid change set header");
-    Ok(serde_json::from_slice(&header)?)
+    let record: Record = serde_json::from_slice(&header)?;
+    ensure!(
+        record.history_bytes <= HISTORY_LIMIT
+            && record.commits <= 64
+            && (record.history_bytes == 0) == (record.commits == 0)
+            && (record.commits == 0 || (record.codex && record.approval.is_some())),
+        "invalid Git history header"
+    );
+    Ok(record)
 }
 
 pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCode> {
@@ -251,6 +320,10 @@ pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCo
     verify(&mut file, &id)?;
     let mut reader = BufReader::new(&file);
     let record = header(&mut reader)?;
+    ensure!(
+        !matches!(action, Action::Commits) || record.commits > 0,
+        "no Git commits in this change set"
+    );
     if record.incomplete {
         eprintln!("capos: warning: session failed, saved changes may be incomplete");
     }
@@ -264,6 +337,8 @@ pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCo
         record.baseline == snapshot.fingerprint(),
         "conflict: workspace changed since staging"
     );
+    let mut series = vec![0; record.history_bytes];
+    reader.read_exact(&mut series)?;
     let mut archive = tempfile::tempfile()?;
     io::copy(&mut reader, &mut archive)?;
     archive.rewind()?;
@@ -272,6 +347,30 @@ pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCo
         "change set {id} for {}",
         review::shown_name(&record.target.to_string_lossy())
     );
+    if !series.is_empty() {
+        if matches!(action, Action::FilesOnly) {
+            ensure!(
+                !changes.is_empty(),
+                "no net file edits, use the complete history or discard by ID"
+            );
+            eprintln!(
+                "capos: files only, applying will discard {} saved Git commit(s)",
+                record.commits
+            );
+        } else {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                history::review_series(&config, &record, &snapshot, &changes, &series, &action)?;
+                if !matches!(action, Action::Diff) {
+                    fs::remove_file(path)
+                        .context("applied commits but could not remove the saved set")?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            anyhow::bail!("Git history requires Apple Silicon macOS");
+        }
+    }
     if matches!(action, Action::Diff) {
         println!(
             "{}",
@@ -354,6 +453,8 @@ mod tests {
         let record = Record {
             codex: false,
             incomplete: false,
+            commits: 0,
+            history_bytes: 0,
             target: config.join("missing"),
             approval: None,
             baseline: String::new(),

@@ -39,7 +39,7 @@ fn store_path(path: &Path) -> Result<&str> {
     Ok(s)
 }
 
-pub(super) fn policy(bundle: &Path) -> Result<String> {
+fn policy(bundle: &Path, execute_tools: bool) -> Result<String> {
     let output = store_path(bundle)?;
     let manifest = bundle.join("store-paths");
     let meta = manifest
@@ -51,8 +51,9 @@ pub(super) fn policy(bundle: &Path) -> Result<String> {
     );
     let list = fs::read_to_string(manifest)?;
     ensure!(!list.is_empty(), "empty tool closure");
-    let mut rule = String::from(
-        "(allow file-read-metadata (literal \"/nix\") (literal \"/nix/store\"))\n(allow file-read* file-map-executable process-exec\n",
+    let exec = if execute_tools { " process-exec" } else { "" };
+    let mut rule = format!(
+        "(allow file-read-metadata (literal \"/nix\") (literal \"/nix/store\"))\n(allow file-read* file-map-executable{exec}\n",
     );
     for path in std::iter::once(output).chain(list.lines()) {
         writeln!(rule, "  (subpath \"{}\")", store_path(Path::new(path))?)?;
@@ -61,9 +62,19 @@ pub(super) fn policy(bundle: &Path) -> Result<String> {
     Ok(rule)
 }
 
+/// The host's Git helpers can load libraries from the bundle. Only the
+/// canonical Git executable named by the host may start.
+pub(crate) fn git_policy(bundle: &Path) -> Result<String> {
+    Ok(format!(
+        "{}{}",
+        super::baseline::GIT_POLICY,
+        policy(bundle, false)?
+    ))
+}
+
 impl DevTools {
     pub(crate) fn validate(&self) -> Result<()> {
-        policy(&self.bundle)?;
+        policy(&self.bundle, true)?;
         for name in ["git", "cargo", "rustc", "nix", "cc"] {
             ensure!(
                 self.bundle.join("bin").join(name).is_file(),
@@ -82,7 +93,7 @@ impl DevTools {
         let build = scratch.join("build");
         fs::create_dir(&cargo)?;
         fs::create_dir(&build)?;
-        sandbox.policy.push_str(&policy(&self.bundle)?);
+        sandbox.policy.push_str(&policy(&self.bundle, true)?);
         let cmd = &mut sandbox.cmd;
         parameter(cmd, "BUILD", &build)?;
         sandbox.policy.push_str(
