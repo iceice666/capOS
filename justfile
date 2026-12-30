@@ -73,3 +73,18 @@ macos-npm: macos
 [macos]
 macos-profile: macos
     target/with-vm bash probes/check-profile.sh
+
+# Compare fresh VMs, a restored Cargo target and five builds in one boot.
+[macos]
+macos-bench runs="30": macos
+    nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
+    nix build .#guest-rootfs-rustfmt --out-link target/guest-rootfs-rustfmt
+    target/with-vm python3 probes/bench-vm.py --runs {{quote(runs)}}
+
+[linux]
+linux-bench runs="30":
+    cargo build -p capos
+    nix build .#guest-rootfs --out-link target/guest-rootfs
+    nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
+    nix build .#guest-rootfs-rustfmt --out-link target/guest-rootfs-rustfmt
+    python3 probes/bench-vm.py --runs {{quote(runs)}}

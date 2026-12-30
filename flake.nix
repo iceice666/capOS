@@ -114,6 +114,7 @@
                 rust
                 pkgs.wasm-tools
                 pkgs.just
+                pkgs.python3
                 pkgs.direnv
               ];
             }
