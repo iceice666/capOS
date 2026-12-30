@@ -4,6 +4,8 @@
 
 若要在隔離環境使用 Claude Code，請參考[只開放 Messages 推論](claude-code.md)。可先用 `target/capos claude --check` 進行離線驗證。
 
+AI CLI 的使用與權限範圍見 [Codex 原生沙箱與審閱](codex.md) 和 [Claude Code 原生與 VM 模式](claude-code.md)。
+
 ## 離線執行
 
 在 Apple Silicon 執行 `nix develop -c just macos` 後，可從 repo 根目錄執行以下指令。Linux 在 Nix 開發環境中用 `cargo run -p capos --` 取代 `target/capos`，需要 KVM。

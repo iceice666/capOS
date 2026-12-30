@@ -3,7 +3,7 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CStr, CString, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -19,17 +19,20 @@ pub(super) enum Node {
     Directory(u64, u64, u32),
     Link(PathBuf),
     File(u32, [u8; 32]),
+    // A filtered snapshot reserves this name, without reading its contents.
+    Excluded,
 }
 
 pub(super) type Tree = BTreeMap<PathBuf, Node>;
 
-/// Policy for a disposable copy. VM mounts and reviewed snapshots always
-/// use the unfiltered defaults, including when revalidating a change set.
+/// VM mounts and VM review use the unfiltered defaults. Native review
+/// always reapplies the same fixed policy when revalidating its baseline.
 pub struct WorkspaceCopy {
     pub max_entries: usize,
     pub max_bytes: u64,
     pub exclude: BTreeSet<OsString>,
     pub exclude_gitignore: bool,
+    pub exclude_credentials: bool,
 }
 
 impl Default for WorkspaceCopy {
@@ -39,6 +42,7 @@ impl Default for WorkspaceCopy {
             max_bytes: 2 * 1024 * 1024 * 1024,
             exclude: BTreeSet::new(),
             exclude_gitignore: false,
+            exclude_credentials: false,
         }
     }
 }
@@ -48,15 +52,37 @@ pub(super) fn copy(grant: &OwnedFd, target: &Path) -> io::Result<()> {
     WorkspaceCopy::default().stage(grant, target)
 }
 
-// Capture the exact bytes copied for review. On revalidation, read the
-// grant again without creating another copy.
-pub(super) fn inspect(grant: &OwnedFd, target: Option<&Path>) -> io::Result<Tree> {
-    let mut tree = Tree::new();
-    WorkspaceCopy::default().walk(grant, target, Some(&mut tree))?;
-    Ok(tree)
-}
-
 impl WorkspaceCopy {
+    /// Refuse to use a credentials directory itself as the project, including
+    /// when reached through a symlink. Call only with a canonical path.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn check_codex_root(project: &Path) -> io::Result<()> {
+        if project
+            .iter()
+            .any(|part| private_name(part) || part.eq_ignore_ascii_case(".git"))
+        {
+            return Err(io::Error::other(
+                "Codex project is inside an excluded directory",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn codex() -> Self {
+        Self {
+            exclude_gitignore: true,
+            exclude_credentials: true,
+            ..Self::default()
+        }
+    }
+
+    // Revalidate with the same rules, without creating another copy.
+    pub(super) fn inspect(&self, grant: &OwnedFd, target: Option<&Path>) -> io::Result<Tree> {
+        let mut tree = Tree::new();
+        self.walk(grant, target, Some(&mut tree))?;
+        Ok(tree)
+    }
+
     /// Copy an open workspace into a fresh directory without following links.
     #[cfg(any(target_os = "macos", test))]
     pub fn stage(&self, grant: &OwnedFd, target: &Path) -> io::Result<()> {
@@ -93,7 +119,7 @@ struct Budget<'a> {
 
 // Both project files and rules must come from the open directory grant.
 // Callers supply one directory entry, never a user-provided path.
-fn open_entry(source: &Dir, name: &CStr) -> io::Result<File> {
+pub(super) fn open_entry(source: &Dir, name: &CStr) -> io::Result<File> {
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     // SAFETY: source and the terminated name live through openat.
     let fd = unsafe { libc::openat(source.as_raw_fd(), name.as_ptr(), flags) };
@@ -129,6 +155,18 @@ fn read_rules(source: &Dir, relative: &Path) -> io::Result<Option<Gitignore>> {
         .build()
         .map_err(|_| io::Error::other("cannot compile ignore rules"))?;
     Ok((!rules.is_empty()).then_some(rules))
+}
+
+fn private_name(name: &OsStr) -> bool {
+    const PRIVATE: &[&str] = &[
+        ".aws", ".ssh", ".env", ".netrc", ".npmrc", ".kube", ".docker", ".gnupg", ".claude",
+        ".codex",
+    ];
+    PRIVATE.iter().any(|entry| name.eq_ignore_ascii_case(entry))
+        || name
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b".env."))
 }
 
 impl Budget<'_> {
@@ -171,14 +209,13 @@ impl Budget<'_> {
         for entry in source.entries()? {
             let entry = entry?;
             let name = entry.file_name();
-            if self.policy.exclude.contains(&name)
-                || (self.policy.exclude_gitignore && name.eq_ignore_ascii_case(".git"))
-            {
-                continue;
-            }
             let dest = relative.join(&name);
             let kind = entry.file_type()?;
-            if self.ignored(&dest, kind.is_dir()) {
+            let excluded = self.policy.exclude.contains(&name)
+                || (self.policy.exclude_gitignore && name.eq_ignore_ascii_case(".git"))
+                || (self.policy.exclude_credentials && private_name(&name))
+                || self.ignored(&dest, kind.is_dir());
+            if excluded && self.tree.is_none() {
                 continue;
             }
             self.entries = self.entries.checked_sub(1).ok_or_else(|| {
@@ -187,6 +224,12 @@ impl Budget<'_> {
                     self.policy.max_entries
                 ))
             })?;
+            if excluded {
+                if let Some(tree) = &mut self.tree {
+                    tree.insert(dest, Node::Excluded);
+                }
+                continue;
+            }
             if kind.is_symlink() {
                 let link = source.read_link_contents(&name)?;
                 if let Some(root) = self.target {
@@ -211,6 +254,11 @@ impl Budget<'_> {
             if meta.is_dir() {
                 self.directory(&Dir::from_std_file(file), &dest, depth - 1)?;
             } else if meta.is_file() {
+                if self.policy.exclude_credentials && meta.nlink() != 1 {
+                    return Err(io::Error::other(format!(
+                        "refusing hard-linked project file: {dest:?}"
+                    )));
+                }
                 // Reject oversized files before creating output, including sparse
                 // files. Still charge actual reads if a file grows during copying.
                 let limit = || {

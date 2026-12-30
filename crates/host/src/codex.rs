@@ -1,0 +1,314 @@
+//! A disposable Codex installation and project, backed by one host-held
+//! Responses grant. No login files, CLI argument forwarding or shared daemon
+//! enter the sandbox, including when the host uses a ChatGPT subscription.
+use std::env;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use capos::handlers::credential::Secret;
+use capos::handlers::fs::DirWorkspace;
+use capos::handlers::net::CodexInference;
+use capos::handlers::vm::{Interrupts, WorkspaceCopy};
+use capos::handlers::{Error, ExecResult, Executor, Handler, HandlerSet, Outcome, Workspace};
+
+use super::changeset::NativeReview;
+use super::native::{self, Sandbox};
+use super::{Streams, execute_vm};
+
+mod home;
+mod login;
+mod settings;
+
+#[derive(clap::Args)]
+pub struct Options {
+    /// Run a trusted installed macOS CLI. Requires Apple Silicon.
+    #[arg(long, required = true)]
+    native: bool,
+    /// Trusted native executable or npm codex.js (default PATH).
+    #[arg(long)]
+    binary: Option<PathBuf>,
+    /// Copy this project, skipping .git, .codex, common secrets and .gitignore matches.
+    #[arg(long)]
+    project: Option<PathBuf>,
+    /// Save changes on success for later diff/apply. Otherwise discard edits.
+    #[arg(long, requires = "project")]
+    review: bool,
+    /// Run interactively. Ctrl-] aborts without saving a change set.
+    #[arg(short = 't', long, conflicts_with = "pipe")]
+    tty: bool,
+    /// Read the prompt from non-terminal stdin.
+    #[arg(long, conflicts_with = "prompt")]
+    pipe: bool,
+    /// Use the host's existing Codex ChatGPT login instead of OPENAI_API_KEY.
+    #[arg(long)]
+    subscription: bool,
+    /// Import selected model and terminal preferences from the host Codex config.toml.
+    #[arg(long)]
+    inherit_config: bool,
+    /// Answer locally with a synthetic stream. No credentials or upstream.
+    #[arg(long)]
+    check: bool,
+    /// Limit valid inference attempts across all tools and retries.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    max_requests: Option<u32>,
+    /// Maximum session duration in seconds.
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=600))]
+    timeout: u64,
+    /// Select the Responses model, overriding any inherited model.
+    #[arg(long)]
+    model: Option<String>,
+    /// One literal prompt, never CLI options.
+    #[arg(last = true)]
+    prompt: Option<String>,
+}
+
+// Resolve npm's launcher without running JS outside Seatbelt or granting
+// access to the whole node_modules tree.
+fn binary(path: Option<PathBuf>) -> Result<PathBuf> {
+    let cli = native::executable("codex", path)?;
+    if !cli.ends_with("bin/codex.js") {
+        return Ok(cli);
+    }
+    let package = cli
+        .parent()
+        .and_then(Path::parent)
+        .context("invalid npm installation")?;
+    let vendor = "vendor/aarch64-apple-darwin/bin/codex";
+    for dir in [
+        package.join("node_modules/@openai/codex-darwin-arm64"),
+        package.join("../codex-darwin-arm64"),
+        package.to_owned(),
+    ] {
+        let path = dir.join(vendor);
+        if path.is_file() {
+            return native::executable("codex", Some(path));
+        }
+    }
+    bail!("cannot locate npm's native Codex executable. Pass --binary with a trusted native CLI")
+}
+
+// Some models route even shell commands through this bundled executable.
+// Resolve it beside the native CLI, never via PATH or the project directory.
+fn code_mode_host(cli: &Path) -> Option<PathBuf> {
+    if !cli.ends_with("codex") {
+        return None;
+    }
+    let helper = cli.with_file_name("codex-code-mode-host");
+    let meta = helper.symlink_metadata().ok()?;
+    (meta.is_file()
+        && meta.uid() == cli.metadata().ok()?.uid()
+        && meta.mode() & 0o111 != 0
+        && meta.mode() & 0o022 == 0)
+        .then_some(helper)
+}
+
+const CODE_MODE_POLICY: &str = r#"
+(allow file-read* file-map-executable process-exec (literal (param "CODE_MODE_HOST")))
+"#;
+
+// Codex probes ancestors for optional configuration. Report files outside
+// the grant as absent instead of failing startup with EPERM.
+const READ_DENIAL: &str = "(deny file-read* (with errno 2))";
+
+// Codex checks managed preferences again at thread/start. Only allow the
+// Codex preferences domain, never SecurityServer or the login Keychain.
+const POLICY: &str = r#"
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
+    (global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.cfprefsd.agent")
+    (local-name "com.apple.cfprefsd.agent"))
+(allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs."))
+(allow user-preference-read (preference-domain "com.openai.codex"))
+(allow file-read-metadata (literal "/private") (literal "/private/tmp") (literal (param "ROOT")))
+(allow file-read* file-map-executable process-exec (subpath "/bin") (subpath "/usr/bin"))
+(allow file-write* (subpath (param "WORK")) (subpath (param "HOME")) (subpath (param "TMP")))
+(deny file-write-unlink (literal (param "WORK")))
+"#;
+
+struct Codex {
+    root: tempfile::TempDir,
+    binary: PathBuf,
+    settings: String,
+    streams: Streams,
+    timeout: Duration,
+    interrupts: Interrupts,
+}
+
+pub fn run(config: Option<PathBuf>, options: Options) -> Result<ExitCode> {
+    let streams = Streams {
+        pipe: options.pipe,
+        tty: options.tty,
+    };
+    native::validate(&streams)?;
+    ensure!(
+        options.check || options.tty || options.pipe || options.prompt.is_some(),
+        "pass a prompt after -- or use --pipe or --tty"
+    );
+    let project = options
+        .project
+        .map(|path| path.canonicalize().context("cannot open Codex project"))
+        .transpose()?;
+    let mut route = match (options.subscription, options.check) {
+        (true, true) => CodexInference::check_subscription(),
+        (false, true) => CodexInference::check(),
+        (true, false) => {
+            let (token, account) = login::load(project.as_deref())?;
+            CodexInference::subscription(token, account).map_err(|e| anyhow!(e))?
+        }
+        (false, false) => {
+            let key = env::var("OPENAI_API_KEY").context(
+                "set OPENAI_API_KEY on the host, use --subscription or use --check offline",
+            )?;
+            let key = Secret::new(key).map_err(|e| anyhow!(e))?;
+            CodexInference::new(key).map_err(|e| anyhow!(e))?
+        }
+    };
+    let base_url = route.base_url();
+    if options.check {
+        eprintln!(
+            "capos: offline Codex check (synthetic Responses stream at {base_url}/responses)"
+        );
+    } else {
+        if options.subscription {
+            eprintln!("capos: using the host's ChatGPT subscription. No API key fallback.");
+        }
+        eprintln!(
+            "capos: POST {base_url}/responses only. Inference may transmit any data Codex can read."
+        );
+    }
+    if let Some(limit) = options.max_requests {
+        route = route.with_request_limit(limit);
+    }
+    let route = Arc::new(route);
+    let session = Codex {
+        root: native::staging_root()?,
+        binary: binary(options.binary)?,
+        settings: settings::render(&base_url, options.inherit_config, project.as_deref())?,
+        streams,
+        timeout: Duration::from_secs(options.timeout),
+        interrupts: Interrupts::install()?,
+    };
+    let scratch = session.root.path().join("scratch");
+    fs::create_dir(&scratch)?;
+    let work = scratch.join("work");
+    let mut review = None;
+    if let Some(project) = project {
+        ensure!(
+            !session.root.path().starts_with(&project),
+            "project contains staging directory"
+        );
+        WorkspaceCopy::check_codex_root(&project)?;
+        if let Some(home) = env::var_os("HOME").and_then(|p| fs::canonicalize(p).ok()) {
+            ensure!(
+                !home.starts_with(&project),
+                "select a project below HOME instead of the entire home directory"
+            );
+        }
+        if options.review {
+            if config.is_none() {
+                let dir = PathBuf::from(env::var_os("HOME").context("missing HOME")?)
+                    .join(".config/capos");
+                ensure!(dir.is_absolute(), "HOME must be absolute");
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .context("cannot create private capOS directory")?;
+            }
+            review = Some(NativeReview::stage(config, &project, &work)?);
+        } else {
+            let mount = DirWorkspace::open(&project)?.mount()?;
+            WorkspaceCopy::codex().stage(&mount.dir, &work)?;
+        }
+    } else {
+        fs::create_dir(&work)?;
+    }
+    let mut args = vec!["--no-daemon".into()];
+    if !options.tty {
+        args.extend(["exec", "--ephemeral", "--skip-git-repo-check"].map(String::from));
+    }
+    if let Some(model) = options.model {
+        args.push(format!("--model={model}"));
+    }
+    if let Some(prompt) = options.prompt {
+        args.extend(["--".into(), prompt]);
+    } else if !options.tty {
+        args.push(
+            if options.pipe {
+                "-"
+            } else {
+                "Reply with capos-inference-ok"
+            }
+            .into(),
+        );
+    }
+    eprintln!("capos: macOS Seatbelt isolates Codex and its tools. Codex's inner sandbox is off.");
+    let grants = vec![("inference".into(), Handler::Destination(route.clone()))];
+    let status = execute_vm(&session, &args, grants)?;
+    if status == ExitCode::SUCCESS {
+        ensure!(
+            !options.check || route.checked(),
+            "no valid Responses request reached the offline check"
+        );
+        if let Some(review) = review {
+            review.save()?;
+        }
+    }
+    Ok(status)
+}
+
+impl Executor for Codex {
+    fn describe(&self) -> String {
+        "native Codex (macOS Seatbelt)".into()
+    }
+
+    fn exec(&self, argv: &[String], grants: HandlerSet) -> Outcome<ExecResult> {
+        let exit_code = self
+            .launch(argv, grants)
+            .map_err(|e| Error::Failed(format!("{e:#}")))?;
+        Ok(ExecResult {
+            exit_code,
+            stdout: String::new(),
+            stderr: String::new(),
+            refused: Vec::new(),
+        })
+    }
+}
+
+impl Codex {
+    fn launch(&self, argv: &[String], grants: HandlerSet) -> Result<i32> {
+        let [(name, Handler::Destination(destination))] = &grants[..] else {
+            bail!("missing inference destination");
+        };
+        ensure!(name == "inference", "unexpected destination");
+        let root = self.root.path();
+        let scratch = root.join("scratch");
+        let home = scratch.join("home");
+        let config = home.join(".codex");
+        fs::create_dir_all(&config)?;
+        fs::write(config.join("config.toml"), &self.settings)?;
+        let mut sandbox = Sandbox::new(root, &self.binary, destination.clone(), READ_DENIAL)?;
+        sandbox.policy.push_str(POLICY);
+        if let Some(helper) = code_mode_host(&self.binary) {
+            native::parameter(&mut sandbox.cmd, "CODE_MODE_HOST", &helper)?;
+            sandbox.policy.push_str(CODE_MODE_POLICY);
+        }
+        let cmd = &mut sandbox.cmd;
+        native::parameter(cmd, "ROOT", root)?;
+        native::parameter(cmd, "WORK", &scratch.join("work"))?;
+        native::parameter(cmd, "HOME", &home)?;
+        native::parameter(cmd, "TMP", &scratch.join("tmp"))?;
+        cmd.env("HOME", home)
+            .env("CODEX_HOME", config)
+            .env("CODEX_CA_CERTIFICATE", root.join("proxy.pem"))
+            .env("CAPOS_PLACEHOLDER", "local-only");
+        sandbox.run(&self.streams, self.timeout, &self.interrupts, argv)
+    }
+}
+
+#[cfg(test)]
+mod tests;

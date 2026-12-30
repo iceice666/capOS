@@ -4,6 +4,14 @@
 
 **只開放可以傳給 Anthropic 的檔案。** 即使封鎖所有其他端點，推論仍會傳送提示、系統指令、工具定義及結果。程式可以把任何讀得到的內容放進這些欄位，也可以另發一個符合格式的推論請求。capOS 無法從格式判斷用途，也無法控制服務端收到資料後如何處理。若資料完全不能外傳，請用[離線執行](general-purpose-execution.md#離線執行)。
 
+## 避免雲端憑證外流
+
+capOS 只控制本機啟動的工作階段，無法改變 Claude Chat 雲端沙箱的代理設定。本機 capOS 代理也會終止 TLS，因此執行代理的主機能看到請求內容。別在不信任的沙箱內登入 AWS、貼入 token 或掛載登入快取。即使只允許推論，工具仍能把讀到的資料送到模型。
+
+- 雲端沙箱若不需連網，請關閉網路出口，另外檢查連接器、MCP 和其他外傳管道。詳見 [Claude 網路存取設定](https://support.claude.com/en/articles/12111783-create-and-edit-files-with-claude)。
+- 本機只需處理單一檔案時，優先用 `--pipe` 傳入已檢查的內容。Claude 原生模式要明列 `--exclude .aws --exclude .env --exclude .env.local` 等名稱，不能假設 `.gitignore` 涵蓋所有機密。VM 模式請提供事先整理過的目錄。[Codex 原生模式](codex.md) 有獨立的預設排除清單。
+- 需要 AWS 資料時，在可信環境以[短期憑證與最小權限](https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html)執行限定的操作，只傳入經檢查的必要結果。capOS 的推論代理沒有提供 AWS 操作或憑證轉送。
+
 ## macOS 原生模式
 
 在 Apple Silicon 上，`--native` 使用已安裝的 macOS Claude Code 和訂閱登入。先確認 `command -v claude` 指向可信任的官方執行檔。capOS 會搜尋 PATH 中的絕對目錄，也可用 `--binary` 明確指定。此模式不需要 VM 映像，會忽略指向 Linux 版的 `CAPOS_CLAUDE_BIN`。

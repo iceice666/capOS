@@ -21,6 +21,10 @@ use capos::runtime;
 mod changeset;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod claude;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod codex;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod native;
 mod npm;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod profile;
@@ -101,6 +105,9 @@ enum Command {
     /// Run Claude Code with only Anthropic Messages inference (VM by default).
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Claude(claude::Options),
+    /// Run Codex CLI in macOS Seatbelt with only OpenAI Responses inference.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Codex(codex::Options),
     /// Preview a saved change set against its original workspace.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Diff { id: String },
@@ -323,6 +330,8 @@ fn real_main() -> Result<ExitCode> {
         Command::NpmBuild(options) => npm::build(options),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Claude(options) => claude::run(cli.config_dir, options),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        Command::Codex(options) => codex::run(cli.config_dir, options),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Diff { id } => changeset::run(cli.config_dir, id, changeset::Action::Diff),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]

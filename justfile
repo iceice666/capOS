@@ -75,6 +75,14 @@ macos-npm: macos
 macos-profile: macos
     target/with-vm bash probes/check-profile.sh
 
+# Run the installed Codex CLI with an isolated HOME and local Responses stream.
+[macos]
+macos-codex-native:
+    cargo build -p capos
+    target/debug/capos codex --native --check --max-requests 1
+    target/debug/capos codex --native --subscription --check --max-requests 1
+    cargo test -p capos --bin capos codex::tests::installed_codex_executes_a_shell_command_offline -- --ignored --exact
+
 # Test the installed macOS client with dummy credentials and no upstream.
 [macos]
 macos-claude-native:

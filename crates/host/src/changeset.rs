@@ -32,6 +32,8 @@ pub struct Approval {
 struct Record {
     target: PathBuf,
     approval: Option<Approval>,
+    #[serde(default)]
+    codex: bool,
     baseline: String,
     created: u64,
 }
@@ -95,13 +97,25 @@ impl Receipt {
         approval: Option<Approval>,
     ) -> Result<Arc<dyn Workspace>> {
         let snapshot = Snapshot::capture(host, &target)?;
+        Ok(self.attach(config, target, snapshot, approval, false))
+    }
+
+    fn attach(
+        &self,
+        config: PathBuf,
+        target: PathBuf,
+        snapshot: Snapshot,
+        approval: Option<Approval>,
+        codex: bool,
+    ) -> Arc<dyn Workspace> {
         let baseline = snapshot.fingerprint();
         let receipt = self.0.clone();
-        Ok(snapshot.defer(move |archive| {
+        snapshot.defer(move |archive| {
             let mut save = || -> Result<String> {
                 Record {
                     target: target.clone(),
                     approval: approval.clone(),
+                    codex,
                     baseline: baseline.clone(),
                     created: now()?,
                 }
@@ -111,13 +125,46 @@ impl Receipt {
             receipt
                 .set(id)
                 .map_err(|_| Error::Failed("duplicate export".into()))
-        }))
+        })
     }
 
     pub fn report(&self) {
         if let Some(id) = self.0.get() {
             eprintln!("\ncapos: saved change set {id}");
         }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub struct NativeReview {
+    config: PathBuf,
+    target: PathBuf,
+    snapshot: Snapshot,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl NativeReview {
+    pub fn stage(config: Option<PathBuf>, project: &Path, work: &Path) -> Result<Self> {
+        let target = project.canonicalize()?;
+        let config = profile::config_path(config, &target)?;
+        let snapshot = Snapshot::capture_codex(DirWorkspace::open(&target)?, &target, Some(work))?;
+        Ok(Self {
+            config,
+            target,
+            snapshot,
+        })
+    }
+
+    pub fn save(self) -> Result<()> {
+        let changes = self.snapshot.codex_changes()?;
+        if !changes.is_empty() {
+            let receipt = Receipt::default();
+            receipt
+                .attach(self.config, self.target, self.snapshot, None, true)
+                .export(&changes)?;
+            receipt.report();
+        }
+        Ok(())
     }
 }
 
@@ -162,7 +209,13 @@ pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCo
         .read_until(b'\n', &mut header)?;
     ensure!(header.last() == Some(&b'\n'), "invalid change set header");
     let record: Record = serde_json::from_slice(&header)?;
-    let snapshot = Snapshot::capture(record.grant(&config)?, &record.target)?;
+    let grant = record.grant(&config)?;
+    let snapshot = if record.codex {
+        ensure!(record.approval.is_none(), "invalid native change set");
+        Snapshot::capture_codex(grant, &record.target, None)?
+    } else {
+        Snapshot::capture(grant, &record.target)?
+    };
     ensure!(
         record.baseline == snapshot.fingerprint(),
         "conflict: workspace changed since staging"
@@ -215,11 +268,47 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
+    fn native_change_set_reopens_filtered_snapshot_and_detects_host_edits() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = temp.path().join("config");
+        let project = temp.path().join("project");
+        let work = temp.path().join("work");
+        fs::create_dir(&config)?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir_all(project.join(".aws"))?;
+        fs::write(project.join(".aws/credentials"), "secret")?;
+        fs::write(project.join("file"), "host\n")?;
+        let review = NativeReview::stage(Some(config.clone()), &project, &work)?;
+        assert!(!work.join(".aws").exists());
+        fs::write(work.join("file"), "changed\n")?;
+        review.save()?;
+        assert_eq!(fs::read(project.join("file"))?, b"host\n");
+        let file = fs::read_dir(&config)?.next().unwrap()?;
+        let name = file.file_name();
+        let id = name
+            .to_str()
+            .unwrap()
+            .strip_prefix("changes-")
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            run(Some(config.clone()), id.clone(), Action::Diff)?,
+            ExitCode::SUCCESS
+        );
+        fs::write(project.join("file"), "host edit\n")?;
+        let err = run(Some(config.clone()), id.clone(), Action::Diff).unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err}");
+        assert_eq!(run(Some(config), id, Action::Discard)?, ExitCode::SUCCESS);
+        Ok(())
+    }
+
+    #[test]
     fn expired_sets_can_only_be_discarded_even_without_the_project() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().to_owned();
         fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
         let record = Record {
+            codex: false,
             target: config.join("missing"),
             approval: None,
             baseline: String::new(),

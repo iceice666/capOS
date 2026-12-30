@@ -41,6 +41,7 @@ use super::{
 #[cfg(target_os = "linux")]
 use crate::vm_helper::HelperMount;
 
+mod native_review;
 mod pipe;
 mod reviewed;
 mod stage;

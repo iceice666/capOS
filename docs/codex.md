@@ -1,0 +1,89 @@
+# 在 macOS 沙箱裡執行 Codex CLI
+
+`capos codex --native` 支援 Apple Silicon。請使用可信的原生 Codex 執行檔。預設從 PATH 的絕對目錄尋找 `codex`，若找到 npm 的 `bin/codex.js`，會直接啟動套件內的 arm64 執行檔。也可用 `--binary PATH` 明確指定。
+
+部分模型（例如 `gpt-6.3-astra`）透過 Code Mode 執行終端命令。請保留原生 `codex` 同目錄的 `codex-code-mode-host`。capOS 只為這個輔助程式增加讀取與執行權限，要求它是與 CLI 同一擁有者的可執行一般檔案，不能是符號連結，也不能讓群組或其他人寫入。輔助程式與命令都受同一個沙箱限制。
+
+## 使用 ChatGPT 訂閱
+
+先在可信主機上執行官方 `codex login`，選擇使用 ChatGPT 登入。若已有有效的檔案式登入，可直接執行下列命令。送出訊息會使用帳號的 Codex 額度。
+
+```sh
+target/debug/capos codex --native --subscription --project . --review --tty
+```
+
+也可以先不提供專案，用一個簡短提示測試正式連線。
+
+```sh
+target/debug/capos codex --native --subscription --max-requests 1 -- '只回覆 OK'
+```
+
+- `--subscription` 只使用主機上 `$CODEX_HOME/auth.json` 的 ChatGPT 登入，未設定時使用 `~/.codex/auth.json`。主機代理負責加入存取權杖和帳號 ID。沙箱使用空白的臨時登入目錄，沒有真實登入檔、存取權杖或更新權杖。即使同時設定了 `OPENAI_API_KEY`，訂閱模式也不會改用 API 金鑰。
+- `CODEX_HOME` 須為專案外的絕對路徑，兩個目錄不能互相包含。登入檔須為本人擁有的私人一般檔案，例如 0600，不能是符號連結或硬連結。請勿把登入檔複製到專案。
+- capOS 不會啟動登入流程、更新權杖或修改登入檔。若憑證失效，請在主機上重新執行 `codex login`。僅存於系統鑰匙圈的登入目前無法使用。儲存方式見 [Codex 登入快取](https://developers.openai.com/codex/auth/#login-caching)。
+
+## 沿用主機的 Codex 偏好
+
+加上 `--inherit-config`，就能在臨時工作區沿用模型、推理強度和狀態列等設定。
+
+```sh
+target/debug/capos codex --native --subscription --inherit-config --project . --review --tty
+```
+
+- 預設不讀主機設定。啟用後讀取 `$CODEX_HOME/config.toml`，未設定 `CODEX_HOME` 時讀取 `~/.codex/config.toml`。全域 `--config-dir` 只控制 capOS 自己的設定目錄。沙箱內的偏好變更不會寫回主機。
+- 模型依序採用 `--model`、設定檔頂層的 `model`、預設的 `gpt-5.5`。也會沿用推理強度與摘要、計畫模式推理強度、回答詳略、個性，以及部分介面偏好，例如狀態列、側欄寬度、主題、終端標題和動畫。
+- 只匯入列入清單的欄位。專案信任、遠端主機、設定組合（profiles）、自訂指令、供應商、憑證、權限、外掛、代理、MCP 和 hooks 都不會從設定檔匯入。登入方式仍由 `--subscription` 決定，`--check --inherit-config` 可以離線驗證偏好。
+- Codex 設定目錄與專案不能互相包含。設定檔上限 1 MiB，須為本人擁有、群組及其他人不可寫入的一般檔案，不能是符號連結或多重硬連結。指定匯入後，若檔案不存在、無法安全讀取、TOML 語法錯誤或偏好型別不符，capOS 會在啟動 Codex 前停止。
+
+## 離線驗證
+
+```sh
+nix develop -c just macos-codex-native
+```
+
+這會建置 capOS、用暫存 HOME 啟動已安裝的 Codex，分別測試 API 金鑰與訂閱模式的路由。兩者都由本機代理回覆 `capos-inference-ok`。最後會用 `gpt-6.3-astra` 的工具介面執行 `/bin/cat check.txt`，確認 Codex 能將檔案內容傳回本機代理。`--check` 本身只測文字回覆，不讀取登入檔或 API 金鑰，也無法確認訂閱是否有效。下列命令可在本機驗證互動介面、專案複製與終端還原。送出一則訊息，收到模擬回應後用 `/exit` 離開。
+
+```sh
+target/debug/capos codex --native --subscription --check --project . --review --tty
+```
+
+若詢問是否升級模型，可選 **Use existing model**。預設使用 `gpt-5.5`，可用 `--model` 指定其他模型。不同版本或模型產生的工具和請求欄位可能被拒絕。測試環境為 Apple Silicon 與 Codex CLI 0.180.0，已驗證本機回應和工具呼叫，未驗證正式帳號的上游相容性與計費。
+
+## 使用與審閱
+
+省略 `--subscription` 時，正式執行需要在可信主機上設定 `OPENAI_API_KEY`，會產生 API 用量。下列範例也可加上 `--subscription` 使用訂閱。兩種模式都只應提供適合送到 OpenAI 的專案和輸入。
+
+```sh
+target/debug/capos codex --native --project . --review --tty
+target/debug/capos codex --native --project . --max-requests 8 -- '檢查測試覆蓋範圍'
+printf '%s\n' '說明如何測試這個函式' | target/debug/capos codex --native --pipe
+```
+
+- 未指定專案時工作區為空。單次提示須放在 `--` 後，以一個參數傳入。管線與互動模式互斥。
+- 子程序可以用系統 shell 和工具讀寫副本。可用 `sh tests.sh` 跑只依賴系統工具的測試。`--tty` 提供 Codex 互動介面。模型執行的命令使用管線，無法另開虛擬終端。主機的 Cargo、套件快取及完整開發環境不會自動掛入。
+- 用 `/exit` 正常結束。Ctrl-C 交給 Codex，Ctrl-] 強制停止。預設及最長時間為 600 秒，可用 `--timeout` 縮短。副本、工具設定和對話都會清除，請忽略 Codex 的 resume 提示。
+- 只有搭配 `--project PATH --review` 且正常退出、確有檔案變更時才會印出 `saved change set` 和 ID。若失敗、逾時或中斷就丟棄修改。離線檢查還須有成功的本機推論請求。未用 `--review` 時一律丟棄修改。
+
+以下將 `ID` 換成剛才的變更集 ID。先看差異，再決定套用或放棄。
+
+```sh
+target/debug/capos diff ID
+target/debug/capos apply ID
+# 或放棄
+target/debug/capos discard ID
+```
+
+變更集保存在專案外的私人目錄。第一次審閱會建立 `~/.config/capos`，既有目錄需屬於自己且權限為 0700。可用全域 `--config-dir` 指定既有的私人絕對路徑，後續動作須用同一目錄。變更集 24 小時內有效，過期後仍需主動丟棄。套用時會在終端審閱，可排除部分檔案。若可見的原始內容已變更，capOS 會拒絕套用。
+
+## 隔離範圍
+
+**不要把雲端憑證放進工作區、提示或工具輸出。** 能發送推論就能將讀到的內容放進請求。即使限制目的地，也無法保證提示裡沒有密鑰。
+
+- 專案複製套用各層 `.gitignore`，固定略過 `.git`、`.codex`、`.claude`、`.aws`、`.ssh`、`.env`、`.env.*`、`.netrc`、`.npmrc`、`.kube`、`.docker`、`.gnupg`。檔名比對不分 ASCII 大小寫，不會掃描其他檔案的內容。包含 AGENTS.md 的專案指令仍可影響工具行為。
+- 副本上限為 2 GiB、100,000 個項目，拒絕硬連結檔案。審閱會匯出一般檔案的新增、修改及個別項目的刪除，略過空目錄和被忽略的輸出。拒絕新增或修改符號連結、檔案類型替換，及會隱藏原有可見輸入的忽略規則變更。匯出封存檔上限為 256 MiB、10,000 筆。這些上限不限制執行期間的磁碟、CPU 或記憶體用量。
+- capOS 透過 `sandbox-exec` 套用預設拒絕的 Seatbelt 規則，僅允許寫入工作副本、臨時 HOME、暫存目錄及必要裝置。為避免巢狀 Seatbelt 使工具失敗，Codex 本身會顯示 `danger-full-access`。外層規則仍套用至 CLI 和子程序。可使用系統工具、部分系統檔案和 Codex 管理偏好設定服務。若 CLI 位於 Nix store，也允許讀取及執行 `/nix/store` 的內容。沒有授予登入鑰匙圈權限。
+- CLI 只可連到這次執行的本機代理。代理用隨機密碼驗證 CONNECT，在本機終止 TLS，檢查請求並由主機另建上游 TLS 連線。主機和代理必須受信任。不要公開子程序環境中的代理網址。主機重建認證標頭，拒絕重新導向。訂閱模式僅允許 `POST https://chatgpt.com/backend-api/codex/responses`，API 金鑰模式僅允許 `POST https://api.openai.com/v1/responses`。
+- 只接受 32 MiB 以內未壓縮的串流推論 JSON，強制 `store=false`，拒絕服務端工具、遠端檔案、已儲存的對話參照及其他 API。模型清單、長對話壓縮及部分輔助功能可能失敗。`store=false` 無法保證供應商不保留任何資料。設定 `--max-requests` 可限制推論嘗試次數，包括工具後續推論、背景請求與重試，無法限制金額。
+- 主機會記錄推論處理結果。CLI 本身的輸出仍可能包含提示或程式碼。高敏感度工作可使用[不授予網路的執行模式](general-purpose-execution.md#離線執行)。
+
+設定依據可參考 [Codex 設定欄位](https://developers.openai.com/codex/config-reference/) 和 [Responses 用戶端工具搜尋](https://developers.openai.com/api/docs/guides/tools-tool-search#client-executed-tool-search)。

@@ -1,4 +1,4 @@
-//! Only capOS accesses the caller's terminal. Claude Code gets the slave of
+//! Only capOS accesses the caller's terminal. The CLI gets the slave of
 //! a fresh controlling PTY and handles line editing and Ctrl-C there.
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};

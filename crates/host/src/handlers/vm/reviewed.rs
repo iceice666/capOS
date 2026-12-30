@@ -14,10 +14,11 @@ type Save = dyn Fn(&mut dyn io::Read) -> Outcome<()> + Send + Sync;
 pub struct Snapshot {
     save: Option<Box<Save>>,
     original: PathBuf,
-    host: DirWorkspace,
+    pub(super) host: DirWorkspace,
     input: DirWorkspace,
-    baseline: stage::Tree,
-    _scratch: tempfile::TempDir,
+    pub(super) baseline: stage::Tree,
+    policy: stage::WorkspaceCopy,
+    _scratch: Option<tempfile::TempDir>,
 }
 
 /// Review against the VM input, then recheck the entire grant before
@@ -43,12 +44,33 @@ pub fn reviewed_grant(
 
 impl Snapshot {
     pub fn capture(host: DirWorkspace, path: &Path) -> Outcome<Self> {
-        let scratch = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .map_err(failed)?;
-        if scratch
-            .path()
+        Self::capture_with(host, path, stage::WorkspaceCopy::default(), None)
+    }
+
+    /// When staging for execution, the caller owns the private scratch root
+    /// and must keep it alive until the local changes have been collected.
+    pub fn capture_codex(host: DirWorkspace, path: &Path, work: Option<&Path>) -> Outcome<Self> {
+        Self::capture_with(host, path, stage::WorkspaceCopy::codex(), work)
+    }
+
+    fn capture_with(
+        host: DirWorkspace,
+        path: &Path,
+        policy: stage::WorkspaceCopy,
+        work: Option<&Path>,
+    ) -> Outcome<Self> {
+        let (root, scratch) = if let Some(work) = work {
+            (work.to_owned(), None)
+        } else {
+            let scratch = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .map_err(failed)?;
+            (scratch.path().join("input"), Some(scratch))
+        };
+        if root
+            .parent()
+            .ok_or_else(|| Error::Denied("missing staging parent".into()))?
             .canonicalize()
             .map_err(failed)?
             .starts_with(path.canonicalize().map_err(failed)?)
@@ -57,8 +79,9 @@ impl Snapshot {
                 "the reviewed workspace contains the staging directory".into(),
             ));
         }
-        let root = scratch.path().join("input");
-        let baseline = stage::inspect(&host.mount()?.dir, Some(&root)).map_err(failed)?;
+        let baseline = policy
+            .inspect(&host.mount()?.dir, Some(&root))
+            .map_err(failed)?;
         let input = DirWorkspace::open(&root).map_err(failed)?;
         Ok(Self {
             save: None,
@@ -66,6 +89,7 @@ impl Snapshot {
             host,
             input,
             baseline,
+            policy,
             _scratch: scratch,
         })
     }
@@ -106,6 +130,7 @@ impl Snapshot {
                     hash.update(b"l");
                     path(&mut hash, target);
                 }
+                stage::Node::Excluded => hash.update(b"x"),
             }
         }
         format!("{:x}", hash.finalize())
@@ -179,7 +204,11 @@ impl Workspace for Snapshot {
         let current = std::fs::metadata(&self.original).map_err(failed)?;
         let root = stage::Node::Directory(current.dev(), current.ino(), current.mode());
         if self.baseline.get(Path::new("")) != Some(&root)
-            || stage::inspect(&self.host.mount()?.dir, None).map_err(failed)? != self.baseline
+            || self
+                .policy
+                .inspect(&self.host.mount()?.dir, None)
+                .map_err(failed)?
+                != self.baseline
         {
             return Err(Error::Rejected(
                 "conflict: workspace changed since staging".into(),
