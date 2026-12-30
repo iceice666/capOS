@@ -81,6 +81,10 @@ pub trait Workspace: Send + Sync {
     /// example. The handler only says so. A wrapper decides what follows
     /// from it, see [`sensitive`].
     fn sensitive(&self, path: &str) -> Option<String>;
+    /// Extra context from a fixed baseline, when the grant has one.
+    fn review_note(&self, _change: &changes::Change) -> Option<String> {
+        None
+    }
     /// Takes the changes a program made in a virtual machine and makes them
     /// in the workspace. Returns the changes it did not make, with the
     /// reason for each. An error means it made none.
@@ -94,8 +98,17 @@ pub trait Workspace: Send + Sync {
 #[derive(Debug)]
 pub struct Mount {
     pub dir: OwnedFd,
-    /// The handler will take no changes, so the machine need not keep any.
-    pub read_only: bool,
+    pub mode: MountMode,
+}
+
+/// The underlying directory is always shared read-only with the VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountMode {
+    ReadOnly,
+    /// Write to a guest-only layer and discard it at shutdown.
+    Scratch,
+    /// Offer the guest layer to the workspace's export policy.
+    Export,
 }
 
 /// Header names and values, in order. A name may be there more than once.
@@ -211,13 +224,40 @@ pub trait Destination: Send + Sync {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecResult {
+pub struct ExecResult<T = String> {
     pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
+    pub stdout: T,
+    pub stderr: T,
     /// Changes the program made to a workspace it was given that were not
     /// kept, each with the name of the workspace and the reason.
     pub refused: Vec<String>,
+}
+
+/// A bounded capture of one guest output stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Captured {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+}
+
+impl From<String> for Captured {
+    fn from(text: String) -> Self {
+        Self {
+            bytes: text.into_bytes(),
+            truncated: false,
+        }
+    }
+}
+
+impl<T> ExecResult<T> {
+    pub fn map_output<U>(self, convert: impl Fn(T) -> U) -> ExecResult<U> {
+        ExecResult {
+            exit_code: self.exit_code,
+            stdout: convert(self.stdout),
+            stderr: convert(self.stderr),
+            refused: self.refused,
+        }
+    }
 }
 
 /// Authority to run a program that the effect system cannot see into.
@@ -225,6 +265,12 @@ pub trait Executor: Send + Sync {
     fn describe(&self) -> String;
     /// Runs `argv` with exactly the handlers in `grants`.
     fn exec(&self, argv: &[String], grants: HandlerSet) -> Outcome<ExecResult>;
+
+    /// Text executors and policy wrappers go through their usual checks.
+    fn exec_bytes(&self, argv: &[String], grants: HandlerSet) -> Outcome<ExecResult<Captured>> {
+        self.exec(argv, grants)
+            .map(|result| result.map_output(Captured::from))
+    }
 }
 
 /// One handler of any kind.

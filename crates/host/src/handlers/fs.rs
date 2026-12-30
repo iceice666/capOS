@@ -11,7 +11,7 @@ use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt, Permissions, PermissionsExt}
 use super::changes::{Change, Changes, Refusal};
 use super::export_check::{Check, MAX_CHECKED};
 use super::sensitive::Place;
-use super::{Error, Mount, Outcome, Workspace};
+use super::{Error, Mount, MountMode, Outcome, Workspace};
 
 /// A directory on the host.
 ///
@@ -284,7 +284,7 @@ impl Workspace for DirWorkspace {
             .map_err(|e| Error::Failed(format!("cannot share {}: {e}", self.label)))?;
         Ok(Mount {
             dir: dir.into_std_file().into(),
-            read_only: false,
+            mode: MountMode::Export,
         })
     }
 
@@ -335,29 +335,48 @@ fn convert(error: io::Error, path: &str) -> Error {
 }
 
 /// Wraps a workspace so that it cannot write.
-pub struct ReadOnly(pub Arc<dyn Workspace>);
+pub struct ReadOnly {
+    inner: Arc<dyn Workspace>,
+    mode: MountMode,
+}
 
 impl ReadOnly {
     pub fn wrap(inner: Arc<dyn Workspace>) -> Arc<dyn Workspace> {
-        Arc::new(ReadOnly(inner))
+        Arc::new(Self {
+            inner,
+            mode: MountMode::ReadOnly,
+        })
+    }
+
+    /// The host grant remains read-only. A VM may shadow it locally.
+    pub fn scratch(inner: Arc<dyn Workspace>) -> Arc<dyn Workspace> {
+        Arc::new(Self {
+            inner,
+            mode: MountMode::Scratch,
+        })
     }
 }
 
 impl Workspace for ReadOnly {
     fn describe(&self) -> String {
-        format!("{} (read-only)", self.0.describe())
+        let mode = if self.mode == MountMode::Scratch {
+            "scratch"
+        } else {
+            "read-only"
+        };
+        format!("{} ({mode})", self.inner.describe())
     }
 
     fn list(&self, path: &str) -> Outcome<Vec<String>> {
-        self.0.list(path)
+        self.inner.list(path)
     }
 
     fn read(&self, path: &str) -> Outcome<Vec<u8>> {
-        self.0.read(path)
+        self.inner.read(path)
     }
 
     fn read_for_review(&self, path: &str, limit: u64) -> Outcome<Option<Vec<u8>>> {
-        self.0.read_for_review(path, limit)
+        self.inner.read_for_review(path, limit)
     }
 
     fn write(&self, _path: &str, _data: &[u8]) -> Outcome<()> {
@@ -365,18 +384,21 @@ impl Workspace for ReadOnly {
     }
 
     fn subdir(&self, path: &str) -> Outcome<Arc<dyn Workspace>> {
-        Ok(ReadOnly::wrap(self.0.subdir(path)?))
+        Ok(Arc::new(Self {
+            inner: self.inner.subdir(path)?,
+            mode: self.mode,
+        }))
     }
 
     fn mount(&self) -> Outcome<Mount> {
         Ok(Mount {
-            read_only: true,
-            ..self.0.mount()?
+            mode: self.mode,
+            ..self.inner.mount()?
         })
     }
 
     fn sensitive(&self, path: &str) -> Option<String> {
-        self.0.sensitive(path)
+        self.inner.sensitive(path)
     }
 
     fn export(&self, _changes: &Changes) -> Outcome<Vec<Refusal>> {
@@ -769,7 +791,7 @@ mod tests {
         let read_only = ReadOnly::wrap(Arc::new(workspace));
         let changes = Packed::new().file("new.txt", "x").changes();
         assert!(matches!(read_only.export(&changes), Err(Error::Denied(_))));
-        assert!(read_only.mount().unwrap().read_only);
+        assert_eq!(read_only.mount().unwrap().mode, MountMode::ReadOnly);
         assert!(!inside.join("new.txt").exists());
     }
 }

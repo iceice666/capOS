@@ -928,3 +928,274 @@ fn a_person_can_keep_the_work_and_leave_out_the_rest() {
     let (pending, _) = outbox.entries().pop().unwrap();
     assert_eq!(pending.attention, [".envrc"]);
 }
+
+#[test]
+fn offline_exec_preserves_arguments_and_mounts_only_read_only_inputs() {
+    let Some(_) = executor() else { return };
+    let (_temp, inside) = tree();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_capos"))
+        .arg("exec")
+        .arg("--workspace")
+        .arg(format!("ws={}", inside.display()))
+        .args([
+            "--",
+            "sh",
+            "-c",
+            r#"
+            test "$PWD" = /work || exit 1
+            test -z "$HTTP_PROXY" && test ! -e /ctl/ca.pem || exit 2
+            if touch ws/new 2>/dev/null; then exit 3; fi
+            sed s/hello/world/ ws/notes.txt || exit 4
+            printf '%s' "$1"
+            echo diagnostic >&2
+            exit 37
+        "#,
+            "sh",
+            "--a 'quoted' $(echo secret)",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(37), "{stderr}");
+    assert_eq!(output.stdout, b"world\n--a 'quoted' $(echo secret)");
+    assert!(stderr.contains("diagnostic"));
+    assert_eq!(stderr.matches("exec on executor").count(), 1);
+    assert!(!stderr.contains("secret"));
+    assert!(!inside.join("new").exists());
+}
+
+#[test]
+fn offline_review_only_offers_successful_exports_and_keeps_selected_files() {
+    use capos::handlers::vm::reviewed_workspace;
+    let Some(vm) = executor() else { return };
+    let vm = vm.export_on_success();
+    let (_temp, inside) = tree();
+    let input = reviewed_workspace(
+        &inside,
+        Arc::new(|_: &Pending| panic!("failed command offered for review")),
+    )
+    .unwrap();
+    let result = shell(
+        &vm,
+        "echo failed > ws/notes.txt; exit 17",
+        grant("ws", input),
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, 17);
+    assert!(!result.refused.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(inside.join("notes.txt")).unwrap(),
+        "hello\n"
+    );
+
+    let input = reviewed_workspace(
+        &inside,
+        Arc::new(|p: &Pending| {
+            assert!(
+                p.review.contains("-hello") && p.review.contains("+changed"),
+                "{}",
+                p.review
+            );
+            Decision::AllowWithout(vec!["skip".into()])
+        }),
+    )
+    .unwrap();
+    let result = shell(
+        &vm,
+        "echo changed > ws/notes.txt; echo no > ws/skip",
+        grant("ws", input),
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(
+        std::fs::read_to_string(inside.join("notes.txt")).unwrap(),
+        "changed\n",
+        "{result:?}"
+    );
+    assert!(!inside.join("skip").exists());
+    assert_eq!(result.refused.len(), 1);
+    assert!(result.refused[0].contains("skip"));
+}
+
+#[test]
+fn scratch_is_writable_only_for_one_boot_and_preserves_binary_output() {
+    let Some(_) = executor() else { return };
+    let (_temp, inside) = tree();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_capos"));
+    command
+        .args([
+            "exec",
+            "--cpus",
+            "1",
+            "--ram-mib",
+            "512",
+            "--timeout",
+            "60",
+            "--scratch",
+        ])
+        .arg(format!("ws={}", inside.display()))
+        .args([
+            "--",
+            "sh",
+            "-ec",
+            r#"
+            test "$(cat ws/notes.txt)" = hello
+            test ! -e "$HOME/state"
+            echo changed > ws/notes.txt
+            test "$(cat ws/notes.txt)" = changed
+            touch "$HOME/state" "$TMPDIR/state" "$CARGO_TARGET_DIR/state"
+            test -z "$(ls -A /ctl/changes)"
+            printf '\000\377\200'
+            printf '\376' >&2
+        "#,
+        ]);
+    for _ in 0..2 {
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(output.stdout, [0, 255, 128]);
+        assert!(output.stderr.ends_with(&[254]));
+        assert!(!stderr.contains("export from exec"), "{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(inside.join("notes.txt")).unwrap(),
+            "hello\n"
+        );
+    }
+}
+
+#[test]
+fn offline_exec_reports_truncation_and_enforces_the_boot_deadline() {
+    let Some(_) = executor() else { return };
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_capos"))
+            .arg("exec")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["--", "head", "-c", "4194305", "/dev/zero"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(output.stdout.len(), 4 * 1024 * 1024);
+    assert!(stderr.contains("stdout truncated"), "{stderr}");
+    let output = run(&["--timeout", "1", "--", "sleep", "30"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("killed after 1"));
+}
+
+#[test]
+fn pipe_streams_before_eof_and_transfers_large_binary_input() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let Some(_) = executor() else { return };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_capos"))
+        .args([
+            "exec",
+            "--pipe",
+            "--timeout",
+            "20",
+            "--",
+            "sh",
+            "-ec",
+            r#"
+            if touch /ctl/no 2>/dev/null; then exit 99; fi
+            printf ready
+            cat
+            printf '\377done' >&2
+            exit 23
+        "#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0; 5];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(&ready, b"ready");
+    let mut stdin = child.stdin.take().unwrap();
+    let data = common::megabytes(5);
+    let sender = std::thread::spawn(move || stdin.write_all(&data));
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(23), "{stderr}");
+    sender.join().unwrap().unwrap();
+    assert!(output.stderr.starts_with(b"\xffdone"), "{stderr}");
+    assert_eq!(output.stdout.len(), 5 * 1024 * 1024);
+    assert!(output.stdout == common::megabytes(5));
+}
+
+#[test]
+fn pipe_does_not_need_eof_when_a_command_exits_or_times_out() {
+    use std::process::{Command, Stdio};
+    let Some(_) = executor() else { return };
+    for (timeout, command, expected) in [("10", "exit 9", 9), ("2", "cat", 2)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_capos"))
+            .args([
+                "exec",
+                "--pipe",
+                "--timeout",
+                timeout,
+                "--",
+                "sh",
+                "-c",
+                command,
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _open = child.stdin.take().unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        if expected == 2 {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("killed after"));
+        }
+    }
+}
+
+#[test]
+fn aggregate_control_limit_stops_the_helper_before_completion() {
+    let Some(_) = executor() else { return };
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_capos"))
+        .args([
+            "exec",
+            "--control-mib",
+            "1",
+            "--timeout",
+            "10",
+            "--",
+            "sh",
+            "-ec",
+            "head -c 600000 /dev/zero; head -c 600000 /dev/zero >&2; sleep 20",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exceeded 1 MiB control limit"));
+}
+
+#[test]
+fn pipe_stops_if_the_downstream_reader_disconnects() {
+    use std::process::{Command, Stdio};
+    let Some(_) = executor() else { return };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_capos"))
+        .args(["exec", "--pipe", "--timeout", "10", "--", "yes"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Broken pipe"),
+        "{output:?}"
+    );
+}

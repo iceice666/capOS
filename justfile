@@ -49,3 +49,22 @@ macos: macos-vm guests
 macos-vm-test: macos
     target/with-vm cargo test -p capos --test vm -- --nocapture --test-threads=1
     ./probes/macos/check-cli.sh
+
+# Keep the formatter and its compiler dependencies out of the default image.
+[macos]
+macos-rustfmt: macos
+    nix build .#guest-rootfs-rustfmt --out-link target/guest-rootfs-rustfmt
+    target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-rustfmt" target/debug/capos exec --workspace ws=crates/script/src -- rustfmt --edition 2024 --check ws/lib.rs
+    target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-rustfmt" target/debug/capos run target/guests/probe.wasm --workspace ws=crates/script/src:ro --vm runner --input 'exec runner with ws -- rustfmt --edition 2024 --check ws/lib.rs' | grep -Ex '1 ok exit 0[[:space:]]*'
+
+# Build and exercise the optional Linux toolchain in a disposable workspace.
+[macos]
+macos-cargo: macos
+    nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
+    target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" sh probes/check-cargo.sh target/debug/capos
+
+# Exercise a private test registry and a separate offline build VM.
+[macos]
+macos-npm: macos
+    nix build .#guest-rootfs-npm --out-link target/guest-rootfs-npm
+    target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-npm" cargo test -p capos --test npm -- --ignored --nocapture --test-threads=1

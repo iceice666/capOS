@@ -35,13 +35,16 @@ use cap_std::fs::Dir;
 use super::changes::Changes;
 use super::proxy::Proxy;
 use super::{
-    Destination, Error, ExecResult, Executor, Handler, HandlerSet, Mount, Outcome, Workspace,
+    Captured, Destination, Error, ExecResult, Executor, Handler, HandlerSet, Mount, MountMode,
+    Outcome, Workspace,
 };
 #[cfg(target_os = "linux")]
 use crate::vm_helper::HelperMount;
 
-#[cfg(target_os = "macos")]
+mod pipe;
+mod reviewed;
 mod stage;
+pub use reviewed::reviewed_workspace;
 
 /// Most bytes of stdout or of stderr returned to the caller.
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
@@ -87,11 +90,37 @@ impl VmConfig {
 
 pub struct VmExecutor {
     config: VmConfig,
+    require_success: bool,
+    stdio: bool,
+    control_mib: Option<u32>,
 }
 
 impl VmExecutor {
     pub fn new(config: VmConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            require_success: false,
+            stdio: false,
+            control_mib: None,
+        }
+    }
+
+    /// Limit host control files, independent of workspace staging.
+    pub fn with_control_limit(mut self, mib: u32) -> Self {
+        self.control_mib = Some(mib);
+        self
+    }
+
+    /// Grant the command this process's standard streams.
+    pub fn with_stdio(mut self) -> Self {
+        self.stdio = true;
+        self
+    }
+
+    /// Preserve the historical Wasm behavior unless explicitly requested.
+    pub fn export_on_success(mut self) -> Self {
+        self.require_success = true;
+        self
     }
 }
 
@@ -101,6 +130,12 @@ impl Executor for VmExecutor {
     }
 
     fn exec(&self, argv: &[String], grants: HandlerSet) -> Outcome<ExecResult> {
+        self.exec_bytes(argv, grants).map(|result| {
+            result.map_output(|stream| String::from_utf8_lossy(&stream.bytes).into_owned())
+        })
+    }
+
+    fn exec_bytes(&self, argv: &[String], grants: HandlerSet) -> Outcome<ExecResult<Captured>> {
         if argv.is_empty() {
             return Err(Error::Denied("there is no command to run".into()));
         }
@@ -150,9 +185,11 @@ impl Executor for VmExecutor {
         let mut shared = Vec::with_capacity(mounts.len());
         for (index, (name, _, mount)) in mounts.iter().enumerate() {
             let tag = format!("ws{index}");
-            // `rw` tells the guest to put a layer of its own on top. The
-            // directory itself is shared read-only in both cases.
-            let mode = if mount.read_only { "ro" } else { "rw" };
+            let mode = match mount.mode {
+                MountMode::ReadOnly => "ro",
+                MountMode::Scratch => "scratch",
+                MountMode::Export => "rw",
+            };
             table.push_str(&format!("{tag} {name} {mode}\n"));
             #[cfg(target_os = "macos")]
             stage::copy(&mount.dir, &scratch.path().join(&tag))
@@ -178,6 +215,19 @@ impl Executor for VmExecutor {
             std::fs::write(control.join("ca.pem"), proxy.authority_pem())
                 .map_err(|e| failed("ca.pem", &e))?;
             Some(proxy)
+        };
+
+        let mut pipes = if self.stdio {
+            if proxy.is_some()
+                || mounts
+                    .iter()
+                    .any(|(_, _, mount)| mount.mode == MountMode::Export)
+            {
+                return Err(Error::Denied("pipe mode cannot proxy or export".into()));
+            }
+            Some(pipe::Pipes::bind(scratch.path()).map_err(|e| failed("pipe setup", &e))?)
+        } else {
+            None
         };
 
         let log_path = scratch.path().join("helper.log");
@@ -230,36 +280,84 @@ impl Executor for VmExecutor {
             });
         }
 
+        let results = Dir::open_ambient_dir(&control, ambient_authority())
+            .map_err(|e| failed("control directory", &e))?;
+        if let Some(mib) = self.control_mib {
+            command.arg("--control-mib").arg(mib.to_string());
+        }
+        let check_usage = || -> Outcome<()> {
+            if let Some(mib) = self.control_mib {
+                let used =
+                    control_usage(&results, &log_path).map_err(|e| failed("control usage", &e))?;
+                if used > u64::from(mib) * 1024 * 1024 {
+                    return Err(Error::Failed(format!(
+                        "microVM: exceeded {mib} MiB control limit"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        check_usage()?;
         let mut child = command
             .spawn()
             .map_err(|e| failed("cannot start the helper", &e))?;
         let deadline = Instant::now() + self.config.timeout;
-        let status = loop {
-            match child.try_wait().map_err(|e| failed("wait", &e))? {
-                Some(status) => break status,
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+        let mut next_check = Instant::now();
+        let mut wait = || -> Outcome<_> {
+            loop {
+                if let Some(status) = child.try_wait().map_err(|e| failed("wait", &e))? {
+                    check_usage()?;
+                    return Ok(status);
+                }
+                let now = Instant::now();
+                if now >= deadline {
                     return Err(Error::Failed(format!(
                         "microVM: killed after {} seconds",
                         self.config.timeout.as_secs()
                     )));
                 }
-                None => std::thread::sleep(Duration::from_millis(20)),
+                if now >= next_check {
+                    check_usage()?;
+                    next_check = now + Duration::from_millis(20);
+                }
+                if let Some(pipes) = &mut pipes {
+                    if !pipes.pump().map_err(|e| failed("pipe", &e))? {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
         };
+        let status = wait().inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })?;
         // The proxy stays up until the VM is gone.
         drop(proxy);
+        if let Some(pipes) = pipes {
+            let exit_code = pipes.exit_code().ok_or_else(|| {
+                let log = helper_log(&log_path);
+                Error::Failed(format!(
+                    "microVM: incomplete pipes ({status}): {}",
+                    last_lines(&log, 5)
+                ))
+            })?;
+            return Ok(ExecResult {
+                exit_code,
+                stdout: Captured::from(String::new()),
+                stderr: Captured::from(String::new()),
+                refused: Vec::new(),
+            });
+        }
 
         // The guest wrote these files, so they are read as untrusted input:
         // through a directory handle that refuses links leading outside it,
         // regular files only, and only up to a fixed size.
-        let results = Dir::open_ambient_dir(&control, ambient_authority())
-            .map_err(|e| failed("control directory", &e))?;
         let Some(exit_code) =
             read_result(&results, "exit").and_then(|text| text.trim().parse::<i32>().ok())
         else {
-            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let log = helper_log(&log_path);
             return Err(Error::Failed(format!(
                 "microVM: ended without a result ({status}): {}",
                 last_lines(&log, 5)
@@ -269,11 +367,27 @@ impl Executor for VmExecutor {
         // of that workspace, which decides what to keep.
         let mut refused = Vec::new();
         for (index, (name, workspace, mount)) in mounts.iter().enumerate() {
-            if mount.read_only {
+            if mount.mode != MountMode::Export {
                 continue;
             }
+            if self.require_success {
+                if exit_code != 0 || !status.success() {
+                    refused.push(format!(
+                        "{name}: export skipped (guest exit {exit_code}, helper {status})"
+                    ));
+                    continue;
+                }
+                if read_result(&results, "packed").as_deref() != Some("ok\n") {
+                    refused.push(format!("{name}: guest did not confirm a complete export"));
+                    continue;
+                }
+            }
             let archive = format!("changes/ws{index}.tar");
-            let changes = match open_result(&results, &archive).map(Changes::read) {
+            let changes = match open_result(&results, &archive).map(if self.require_success {
+                Changes::read_complete
+            } else {
+                Changes::read
+            }) {
                 Some(Ok(changes)) => changes,
                 Some(Err(error)) => {
                     refused.push(format!("{name}: its changes could not be read: {error}"));
@@ -296,11 +410,49 @@ impl Executor for VmExecutor {
         }
         Ok(ExecResult {
             exit_code,
-            stdout: read_result(&results, "stdout").unwrap_or_default(),
-            stderr: read_result(&results, "stderr").unwrap_or_default(),
+            stdout: capture(&results, "stdout"),
+            stderr: capture(&results, "stderr"),
             refused,
         })
     }
+}
+
+// The only directory in the protocol is changes/. Bound traversal even
+// when a guest creates unexpected entries. Never walk guest-provided links.
+fn control_usage(control: &Dir, log: &std::path::Path) -> std::io::Result<u64> {
+    let mut total = std::fs::metadata(log)?.len();
+    let mut count = 0;
+    for root in [true, false] {
+        let dir = if root {
+            control.try_clone()?
+        } else {
+            control.open_dir("changes")?
+        };
+        for entry in dir.entries()? {
+            let entry = entry?;
+            count += 1;
+            if count > 4096 {
+                return Err(std::io::Error::other("too many control files"));
+            }
+            let meta = entry.metadata()?;
+            if meta.is_dir() != (root && entry.file_name() == "changes") {
+                return Err(std::io::Error::other("unexpected control directory"));
+            }
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
+}
+
+fn helper_log(path: &std::path::Path) -> String {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut log) = File::open(path) else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = log.seek(SeekFrom::End(-8192));
+    let _ = log.take(8192).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// A grant name becomes a directory under `/work` and a word in a file that
@@ -336,6 +488,15 @@ fn open_result(results: &Dir, name: &str) -> Option<File> {
         return None;
     }
     Some(results.open(name).ok()?.into_std())
+}
+
+fn capture(results: &Dir, name: &str) -> Captured {
+    let mut bytes = Vec::new();
+    let read = open_result(results, name)
+        .and_then(|file| file.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).ok());
+    let truncated = read.is_none() || bytes.len() as u64 > MAX_OUTPUT;
+    bytes.truncate(MAX_OUTPUT as usize);
+    Captured { bytes, truncated }
 }
 
 fn read_result(results: &Dir, name: &str) -> Option<String> {

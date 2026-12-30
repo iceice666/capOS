@@ -243,6 +243,7 @@ dependencies = [
  "libloading",
  "rcgen",
  "rustls",
+ "sha2",
  "similar",
  "tar",
  "tempfile",

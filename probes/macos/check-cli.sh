@@ -12,3 +12,6 @@ report=$("$target/capos" run "$target/guests/probe.wasm" \
     --input 'exec runner with ws -- cat /work/ws/message')
 echo "$report"
 grep -Fxq '1 ok exit 0 workspace reached' <<< "$report"
+
+direct=$("$target/capos" exec --workspace 'ws=sample project' -- sed 's/reached/checked/' ws/message)
+test "$direct" = 'workspace checked'

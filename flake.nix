@@ -36,8 +36,8 @@
 
       # The root file system of the microVM that `exec` runs commands in. It
       # holds only the closure of the tools below, not the host's Nix store.
-      guestRootfs =
-        pkgs:
+      mkGuestRootfs =
+        pkgs: extraPackages:
         let
           # Assemble the tree with native build tools. On Apple Silicon the
           # guest binaries come from the aarch64-linux binary cache.
@@ -58,8 +58,7 @@
               guest.curl
               # Carries the guest's proxy connections over vsock.
               guest.socat
-              guest.busybox
-            ];
+            ] ++ extraPackages guest ++ [ guest.busybox ];
             pathsToLink = [ "/bin" ];
             ignoreCollisions = true;
           };
@@ -74,6 +73,7 @@
           echo 'root:x:0:' > $out/etc/group
           install -m 0555 ${./guest/init.sh} $out/capos-init
         '';
+      guestRootfs = pkgs: mkGuestRootfs pkgs (_: [ ]);
     in
     {
       packages = forEachSystem (
@@ -82,6 +82,14 @@
           (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.system == "aarch64-darwin")
           {
             guest-rootfs = guestRootfs pkgs;
+            guest-rootfs-npm = mkGuestRootfs pkgs (guest: [ guest.nodejs-slim guest.nodejs-slim.npm ]);
+            guest-rootfs-cargo = mkGuestRootfs pkgs (guest: [
+              guest.cargo
+              guest.rustc
+              guest.stdenv.cc
+              guest.stdenv.cc.bintools
+            ]);
+            guest-rootfs-rustfmt = mkGuestRootfs pkgs (guest: [ guest.rustfmt ]);
           }
       );
 

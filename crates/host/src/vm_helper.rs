@@ -4,8 +4,8 @@
 //! guest's exit code, so the host runs this in a child process of its own
 //! (`capos vm-helper`). Everything the VM can reach is listed here: a
 //! read-only root, the control directory, one virtiofs device per granted
-//! workspace and, only when asked, one vsock port that leads to the host's
-//! proxy. There is no network device.
+//! workspace and, only when asked, vsock ports for either local pipes
+//! or the host proxy. There is no network device.
 
 use std::ffi::{CString, c_char};
 use std::os::unix::ffi::OsStrExt;
@@ -19,6 +19,8 @@ use libloading::{Library, Symbol};
 const ROOT_TAG: &str = "/dev/root";
 /// The tag `guest/init.sh` mounts on `/ctl`.
 pub const CONTROL_TAG: &str = "capos-ctl";
+/// stdin, stdout, stderr and exit status. The guest connects to each once.
+pub const PIPE_PORTS: [u32; 4] = [1025, 1026, 1027, 1028];
 /// The vsock port `guest/init.sh` forwards the proxy port to.
 const PROXY_VSOCK_PORT: u32 = 1024;
 
@@ -80,6 +82,26 @@ impl HelperMount {
 }
 
 type AddVirtiofs = unsafe extern "C" fn(u32, *const c_char, *const c_char, u64, bool) -> i32;
+
+/// Cap growth of any one file opened by the helper, including virtiofs
+/// writes, between aggregate usage checks by the parent process.
+pub fn limit_files(mib: u32) -> Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls receive a valid rlimit and only affect this child.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        limit.rlim_cur = limit.rlim_cur.min(u64::from(mib) * 1024 * 1024);
+        if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
 
 /// Configures the VM and enters it. Returns only if the VM did not start.
 pub fn enter(
@@ -146,19 +168,29 @@ pub fn enter(
         // The implicit vsock device carries transparent socket
         // impersonation, which would give the guest the host's network.
         check("disable_implicit_vsock", disable_implicit_vsock(ctx))?;
-        if let Some(socket) = proxy_socket {
-            // A vsock device with no impersonation, and one port on it that
-            // leads to the proxy's socket and nowhere else.
+        let pipe = control.join("pipe").is_file();
+        if pipe || proxy_socket.is_some() {
+            // No impersonation. Map only the explicitly selected local sockets.
             let add_vsock: Symbol<unsafe extern "C" fn(u32, u32) -> i32> =
                 library.get(b"krun_add_vsock\0")?;
             let add_vsock_port: Symbol<unsafe extern "C" fn(u32, u32, *const c_char) -> i32> =
                 library.get(b"krun_add_vsock_port\0")?;
             check("add_vsock", add_vsock(ctx, 0))?;
-            let socket_c = path(socket)?;
-            check(
-                "add_vsock_port",
-                add_vsock_port(ctx, PROXY_VSOCK_PORT, socket_c.as_ptr()),
-            )?;
+            let connect = |port, socket: &Path| -> Result<()> {
+                let socket_c = path(socket)?;
+                check(
+                    "add_vsock_port",
+                    add_vsock_port(ctx, port, socket_c.as_ptr()),
+                )?;
+                Ok(())
+            };
+            if pipe {
+                for port in PIPE_PORTS {
+                    connect(port, &control.with_file_name(port.to_string()))?;
+                }
+            } else if let Some(socket) = proxy_socket {
+                connect(PROXY_VSOCK_PORT, socket)?;
+            }
         }
 
         let share = |tag: &str, host: &Path, read_only: bool| -> Result<()> {
@@ -171,7 +203,7 @@ pub fn enter(
             Ok(())
         };
         share(ROOT_TAG, rootfs, true)?;
-        share(CONTROL_TAG, control, false)?;
+        share(CONTROL_TAG, control, pipe)?;
         for mount in mounts {
             #[cfg(target_os = "macos")]
             share(&mount.tag, &control.with_file_name(&mount.tag), true)?;

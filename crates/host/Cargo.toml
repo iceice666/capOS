@@ -24,6 +24,7 @@ wasmtime = { version = "52", default-features = false, features = ["component-mo
 [target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 libc = "0.2"
 libloading = "0.8"
+sha2 = "0.10"
 
 [dev-dependencies]
 wit-component = "0.264"

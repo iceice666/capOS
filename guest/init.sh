@@ -3,7 +3,7 @@
 #
 # The host shares a control directory as the virtiofs tag `capos-ctl`. It
 # holds:
-#   mounts   one line per granted workspace: "<virtiofs tag> <name> <ro|rw>"
+#   mounts   one line per granted workspace: "<virtiofs tag> <name> <ro|scratch|rw>"
 #   changes  an empty directory. For each `rw` workspace this script leaves
 #            `<tag>.tar` there: what the command changed in it
 #   run.sh   the command to run
@@ -12,8 +12,6 @@
 # This script writes stdout, stderr and the exit code back into it.
 export PATH=/bin
 
-mount -t tmpfs -o mode=1777 tmpfs /tmp
-mount -t tmpfs tmpfs /work
 mount -t virtiofs capos-ctl /ctl || exit 125
 
 fail() {
@@ -22,13 +20,19 @@ fail() {
     exit 125
 }
 
+# Each boot gets a private home and build directory outside all exports.
+mount -t tmpfs -o mode=1777,size=50% tmpfs /tmp || fail "cannot mount /tmp"
+mount -t tmpfs tmpfs /work || fail "cannot mount /work"
+export HOME=/tmp/home TMPDIR=/tmp/tmp CARGO_TARGET_DIR=/tmp/target
+mkdir -m 700 "$HOME" "$TMPDIR" "$CARGO_TARGET_DIR" || fail "cannot prepare temporary directories"
+
 # Every workspace is shared read-only. One that takes changes gets a layer
 # on top, in memory, which holds everything the command writes. The host
 # reads that layer afterwards and decides what to keep.
 mount -t tmpfs -o size=75%,mode=0700 tmpfs /layers || fail "cannot mount /layers"
 while read -r tag name mode; do
     mkdir -p "/work/$name" || fail "cannot create /work/$name"
-    if [ "$mode" = rw ]; then
+    if [ "$mode" = rw ] || [ "$mode" = scratch ]; then
         mkdir -p "/layers/$tag/below" "/layers/$tag/above" "/layers/$tag/scratch"
         mount -t virtiofs -o ro "$tag" "/layers/$tag/below" || fail "cannot mount $name"
         # The three features that are turned off would leave marks in the
@@ -63,6 +67,24 @@ if [ -f /ctl/ca.pem ]; then
 fi
 
 cd /work
+# In pipe mode /ctl is read-only. Separate FIFOs keep command stderr apart
+# from relay diagnostics. A command that stops reading must not wait on stdin.
+if [ -f /ctl/pipe ]; then
+    mkfifo /tmp/in /tmp/out /tmp/err || exit 125
+    socat -u VSOCK-CONNECT:2:1025 STDOUT > /tmp/in &
+    input=$!
+    socat -u STDIN VSOCK-CONNECT:2:1026 < /tmp/out &
+    output=$!
+    socat -u STDIN VSOCK-CONNECT:2:1027 < /tmp/err &
+    errors=$!
+    /bin/sh /ctl/run.sh < /tmp/in > /tmp/out 2> /tmp/err
+    status=$?
+    kill "$input" 2>/dev/null || :
+    wait "$output" && wait "$errors" || exit 125
+    # Keep the VM alive until the host has drained both output streams.
+    echo "$status" | socat -t 60 - VSOCK-CONNECT:2:1028
+    exit "$status"
+fi
 /bin/sh /ctl/run.sh > /ctl/stdout 2> /ctl/stderr
 status=$?
 
@@ -72,14 +94,18 @@ status=$?
 # that has one. A file with more than one name is stored once under each
 # name.
 cd /
+packed=yes
 while read -r tag name mode; do
     [ "$mode" = rw ] || continue
     tar --xattrs --hard-dereference \
         --xattrs-include=trusted.overlay.opaque \
         --xattrs-include=trusted.overlay.redirect \
         --xattrs-include=trusted.overlay.metacopy \
-        -C "/layers/$tag/above" -cf "/ctl/changes/$tag.tar" . 2>> /ctl/stderr
+        -C "/layers/$tag/above" -cf "/ctl/changes/$tag.tar" . 2>> /ctl/stderr || packed=no
 done < /ctl/mounts
 
-echo "$status" > /ctl/exit
-sync
+echo "$status" > /ctl/exit || exit 125
+[ "$packed" = yes ] || exit 125
+echo ok > /ctl/packed || exit 125
+sync || exit 125
+exit "$status"

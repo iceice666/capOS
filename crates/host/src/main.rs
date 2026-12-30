@@ -17,6 +17,8 @@ use capos::handlers::{Handler, HandlerSet};
 use capos::manifest::Manifest;
 use capos::runtime;
 
+mod npm;
+
 #[derive(Parser)]
 #[command(about = "Runs a program whose only way out is the handlers it is given")]
 struct Cli {
@@ -56,6 +58,30 @@ enum Command {
         mounts: Vec<String>,
         #[arg(long)]
         proxy_socket: Option<PathBuf>,
+        #[arg(long)]
+        control_mib: Option<u32>,
+    },
+    /// Fetch locked dependencies from one HTTPS registry, then build in a fresh offline VM.
+    NpmBuild(npm::Options),
+    /// Run a Linux command offline in a fresh microVM, starting in /work.
+    Exec {
+        /// Mount a directory read-only at /work/NAME. No implicit mounts.
+        #[arg(long = "workspace", value_name = "NAME=PATH")]
+        workspaces: Vec<String>,
+        /// Allow guest-only changes and discard them when the VM stops.
+        #[arg(long = "scratch", value_name = "NAME=PATH")]
+        scratch: Vec<String>,
+        #[command(flatten)]
+        limits: Limits,
+        /// Allow changes to one snapshot after successful execution and terminal review.
+        #[arg(long, value_name = "NAME=PATH")]
+        review: Option<String>,
+        /// Stream stdin, stdout and stderr directly. Requires non-terminal stdin.
+        #[arg(long, conflicts_with = "review")]
+        pipe: bool,
+        /// Command and arguments inside the guest.
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        argv: Vec<String>,
     },
     /// Runs a component with the handlers named on the command line.
     Run {
@@ -98,6 +124,22 @@ enum Command {
     },
 }
 
+#[derive(clap::Args)]
+struct Limits {
+    /// Virtual CPUs (default 2).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+    cpus: Option<u8>,
+    /// Guest memory in MiB (default 4096).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(128..=4096))]
+    ram_mib: Option<u32>,
+    /// Stop when VM control files and helper log exceed this many MiB.
+    #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u32).range(1..=512))]
+    control_mib: u32,
+    /// Maximum seconds for boot, execution and packing (default 600).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600))]
+    timeout: Option<u64>,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Approve {
     Ask,
@@ -126,12 +168,16 @@ fn real_main() -> Result<ExitCode> {
         ram_mib,
         mounts,
         proxy_socket,
+        control_mib,
     } = &cli.command
     {
         let mounts = mounts
             .iter()
             .map(|text| capos::vm_helper::HelperMount::parse(text))
             .collect::<Result<Vec<_>>>()?;
+        if let Some(limit) = control_mib {
+            capos::vm_helper::limit_files(*limit)?;
+        }
         capos::vm_helper::enter(
             libkrun,
             rootfs,
@@ -143,15 +189,17 @@ fn real_main() -> Result<ExitCode> {
         )?;
         unreachable!("enter returns only with an error");
     }
-    let engine = runtime::engine().map_err(|e| anyhow!("cannot start the engine: {e:#}"))?;
+    let engine = || runtime::engine().map_err(|e| anyhow!("cannot start the engine: {e:#}"));
     match cli.command {
         Command::Inspect { component } => {
+            let engine = engine()?;
             for function in &manifest(&engine, &component)?.0 {
                 println!("{function}");
             }
             Ok(ExitCode::SUCCESS)
         }
         Command::Check { parent, child } => {
+            let engine = engine()?;
             let extra = manifest(&engine, &child)?.exceeds(&manifest(&engine, &parent)?);
             if extra.is_empty() {
                 println!("ok: the child imports nothing the parent does not");
@@ -170,6 +218,61 @@ fn real_main() -> Result<ExitCode> {
         }
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::VmHelper { .. } => unreachable!("handled above"),
+        Command::NpmBuild(options) => npm::build(options),
+        Command::Exec {
+            workspaces,
+            scratch,
+            pipe,
+            limits,
+            review,
+            argv,
+        } => {
+            let mut grants = HandlerSet::new();
+            let inputs = workspaces
+                .iter()
+                .map(|spec| (spec, false))
+                .chain(scratch.iter().map(|spec| (spec, true)));
+            for (spec, disposable) in inputs {
+                let usage = if disposable {
+                    "--scratch NAME=PATH"
+                } else {
+                    "--workspace NAME=PATH"
+                };
+                let (name, path) = split_grant(spec, usage)?;
+                let dir = Arc::new(
+                    DirWorkspace::open(Path::new(path))
+                        .with_context(|| format!("cannot open workspace {path}"))?,
+                );
+                let workspace = if disposable {
+                    ReadOnly::scratch(dir)
+                } else {
+                    ReadOnly::wrap(dir)
+                };
+                grants.push((name.to_owned(), Handler::Workspace(workspace)));
+            }
+            if let Some(spec) = review {
+                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+                {
+                    use std::io::IsTerminal;
+                    let (name, path) = split_grant(&spec, "--review NAME=PATH")?;
+                    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+                        bail!("--review requires a terminal on stdin and stderr");
+                    }
+                    let workspace = capos::handlers::vm::reviewed_workspace(
+                        Path::new(path),
+                        Arc::new(AskOnTerminal),
+                    )?;
+                    grants.push((name.to_owned(), Handler::Workspace(workspace)));
+                }
+                #[cfg(not(any(
+                    target_os = "linux",
+                    all(target_os = "macos", target_arch = "aarch64")
+                )))]
+                bail!("cannot review {spec} without microVM support");
+            }
+            let executor = vm_executor(Some(limits), pipe)?;
+            execute_vm(executor.as_ref(), &argv, grants)
+        }
         Command::Run {
             component,
             script,
@@ -204,6 +307,7 @@ fn real_main() -> Result<ExitCode> {
                 (None, None) => String::new(),
             };
 
+            let engine = engine()?;
             let component = load(&engine, &component)?;
             let report = runtime::run(&engine, &component, handlers, &input)
                 .map_err(|e| anyhow!("the program could not run: {e:#}"))?;
@@ -237,6 +341,42 @@ fn real_main() -> Result<ExitCode> {
             }
         }
     }
+}
+
+fn execute_vm(
+    executor: &dyn capos::handlers::Executor,
+    argv: &[String],
+    grants: HandlerSet,
+) -> Result<ExitCode> {
+    let mut audit = Vec::new();
+    let result = runtime::execute(executor, argv, grants, &mut audit);
+    for entry in audit {
+        // Command arguments can contain secrets.
+        eprintln!(
+            "{} on {}: {}",
+            entry.operation,
+            capos::handlers::review::shown_name(&entry.capability),
+            capos::handlers::review::shown_name(&entry.outcome)
+        );
+    }
+    let result = result?;
+    for refusal in &result.refused {
+        eprintln!("not kept: {}", capos::handlers::review::shown_name(refusal));
+    }
+    use std::io::Write;
+    std::io::stdout().lock().write_all(&result.stdout.bytes)?;
+    std::io::stderr().lock().write_all(&result.stderr.bytes)?;
+    for (name, output) in [("stdout", &result.stdout), ("stderr", &result.stderr)] {
+        if output.truncated {
+            eprintln!("capos: {name} truncated at {} bytes", output.bytes.len());
+        }
+    }
+    let code = u8::try_from(result.exit_code).context("invalid guest exit code")?;
+    if code == 0 && !result.refused.is_empty() {
+        eprintln!("guest exit 0, export incomplete");
+        return Ok(ExitCode::from(3));
+    }
+    Ok(ExitCode::from(code))
 }
 
 fn read(path: &Path) -> Result<String> {
@@ -367,7 +507,7 @@ fn build_handlers(
     }
 
     for name in vms {
-        let mut handler = vm_executor()?;
+        let mut handler = vm_executor(None, false)?;
         if hold.iter().any(|held| held == name) {
             handler = Held::wrap(handler, approver.clone(), outbox.clone());
         }
@@ -388,15 +528,33 @@ fn build_handlers(
 }
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-fn vm_executor() -> Result<Arc<dyn capos::handlers::Executor>> {
+fn vm_executor(limits: Option<Limits>, pipe: bool) -> Result<Arc<dyn capos::handlers::Executor>> {
     use capos::handlers::vm::{VmConfig, VmExecutor};
     let helper = std::env::current_exe().context("cannot find this program's own path")?;
-    let config = VmConfig::from_env(helper).map_err(|e| anyhow!("--vm: {e}"))?;
+    let mut config = VmConfig::from_env(helper).map_err(|e| anyhow!("--vm: {e}"))?;
+    if let Some(limits) = limits {
+        config.cpus = limits.cpus.unwrap_or(config.cpus);
+        config.ram_mib = limits.ram_mib.unwrap_or(config.ram_mib);
+        if let Some(seconds) = limits.timeout {
+            config.timeout = std::time::Duration::from_secs(seconds);
+        }
+        let mut vm = VmExecutor::new(config)
+            .export_on_success()
+            .with_control_limit(limits.control_mib);
+        if pipe {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() {
+                bail!("--pipe requires redirected stdin (use </dev/null for no input)");
+            }
+            vm = vm.with_stdio();
+        }
+        return Ok(Arc::new(vm));
+    }
     Ok(Arc::new(VmExecutor::new(config)))
 }
 
 #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
-fn vm_executor() -> Result<Arc<dyn capos::handlers::Executor>> {
+fn vm_executor(_: Option<Limits>, _: bool) -> Result<Arc<dyn capos::handlers::Executor>> {
     bail!("--vm: the microVM executor is available on Linux and Apple Silicon macOS")
 }
 

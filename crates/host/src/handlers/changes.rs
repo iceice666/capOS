@@ -105,11 +105,48 @@ pub struct Changes {
 }
 
 impl Changes {
+    /// Native review requires the two terminating tar blocks, including
+    /// the first one consumed by tar::Archive. EOF alone is ambiguous.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    pub(crate) fn read_complete(archive: File) -> io::Result<Self> {
+        let len = archive.metadata()?.len();
+        if len > 256 * 1024 * 1024 || !len.is_multiple_of(512) {
+            return Err(invalid("oversized or misaligned export"));
+        }
+        let mut changes = Self::parse(archive, 10_000)?;
+        let end = changes.archive.stream_position()?;
+        if end < 512 || end + 512 > len {
+            return Err(invalid("missing end of archive"));
+        }
+        changes.archive.seek(io::SeekFrom::Start(end - 512))?;
+        let mut block = [0; 512];
+        for _ in 0..(len - end + 512) / 512 {
+            changes.archive.read_exact(&mut block)?;
+            if block != [0; 512] {
+                return Err(invalid("invalid end of archive"));
+            }
+        }
+        let mut paths = BTreeSet::new();
+        for change in &changes.list {
+            if !paths.insert(change.path()) {
+                return Err(invalid("duplicate export path"));
+            }
+        }
+        if !changes.unusable.is_empty() {
+            return Err(invalid("export contains unsupported entries"));
+        }
+        Ok(changes)
+    }
+
     /// Reads the list of changes from an archive.
-    pub fn read(mut archive: File) -> io::Result<Self> {
+    pub fn read(archive: File) -> io::Result<Self> {
+        Self::parse(archive, usize::MAX)
+    }
+
+    fn parse(mut archive: File, limit: usize) -> io::Result<Self> {
         let mut list = Vec::new();
         let mut unusable = Vec::new();
-        for_each_entry(&mut archive, |entry, _| {
+        for_each_entry(&mut archive, limit, |entry, _| {
             match entry {
                 Entry::Change(change) => list.push(change),
                 Entry::Unusable(refusal) => unusable.push(refusal),
@@ -234,7 +271,7 @@ impl Changes {
         archive.rewind()?;
         let mut number = 0;
         let mut wanted = self.origin.iter().peekable();
-        for_each_entry(&mut archive, |entry, content| {
+        for_each_entry(&mut archive, usize::MAX, |entry, content| {
             let Entry::Change(change) = entry else {
                 return Ok(());
             };
@@ -331,11 +368,15 @@ impl Extended {
 /// hides the records after it.
 fn for_each_entry(
     archive: &mut impl Read,
+    limit: usize,
     mut each: impl FnMut(Entry, &mut dyn Read) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut archive = Archive::new(archive);
     let mut extended = Extended::default();
-    for entry in archive.entries()?.raw(true) {
+    for (index, entry) in archive.entries()?.raw(true).enumerate() {
+        if index >= limit {
+            return Err(invalid("too many export entries"));
+        }
         let mut entry = entry?;
         match entry.header().entry_type() {
             EntryType::XHeader => {
@@ -543,6 +584,22 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::Packed;
     use super::*;
+
+    #[test]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    fn review_requires_a_complete_unambiguous_archive() {
+        let mut file = Packed::new().file("a", "abc").changes().archive;
+        file.rewind().unwrap();
+        file.set_len(1536).unwrap();
+        assert!(Changes::read_complete(file).is_err());
+        let mut file = Packed::new()
+            .file("a", "first")
+            .file("a", "second")
+            .changes()
+            .archive;
+        file.rewind().unwrap();
+        assert!(Changes::read_complete(file).is_err());
+    }
 
     #[test]
     fn an_archive_becomes_a_list_of_changes() {

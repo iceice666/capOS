@@ -440,33 +440,16 @@ impl caps::HostExecutor for State {
         grants: Vec<(String, caps::Capability)>,
     ) -> wasmtime::Result<Result<caps::ExecResult, caps::Error>> {
         let handler = self.table.get(&this)?.0.clone();
-        let requests = Arc::new(Mutex::new(Some(Vec::new())));
-        let mut given: HandlerSet = Vec::with_capacity(grants.len());
-        for (name, capability) in grants {
-            let granted = match self.take(capability)? {
-                Handler::Destination(inner) => Handler::Destination(Arc::new(Recorded {
-                    inner,
-                    log: requests.clone(),
-                })),
-                Handler::Workspace(inner) => Handler::Workspace(Arc::new(RecordedWorkspace {
-                    inner,
-                    log: requests.clone(),
-                })),
-                other => other,
-            };
-            given.push((name, granted));
-        }
-        let names: Vec<&str> = given.iter().map(|(name, _)| name.as_str()).collect();
-        let detail = format!("{} with [{}]", argv.join(" "), names.join(", "));
-        let outcome = handler.exec(&argv, given);
-        // What the command asked for while it ran comes before its own end.
-        self.audit.extend(requests.lock().unwrap().take().unwrap());
-        self.record(handler.describe(), "exec", detail, &outcome);
+        let given = grants
+            .into_iter()
+            .map(|(name, cap)| Ok((name, self.take(cap)?)))
+            .collect::<wasmtime::Result<_>>()?;
+        let outcome = execute(handler.as_ref(), &argv, given, &mut self.audit);
         Ok(outcome
             .map(|result| caps::ExecResult {
                 exit_code: result.exit_code,
-                stdout: result.stdout,
-                stderr: result.stderr,
+                stdout: String::from_utf8_lossy(&result.stdout.bytes).into_owned(),
+                stderr: String::from_utf8_lossy(&result.stderr.bytes).into_owned(),
                 refused: result.refused,
             })
             .map_err(convert))
@@ -476,6 +459,38 @@ impl caps::HostExecutor for State {
         self.table.delete(this)?;
         Ok(())
     }
+}
+
+/// Record delegated effects once, followed by the enclosing execution.
+pub fn execute(
+    handler: &dyn handlers::Executor,
+    argv: &[String],
+    grants: HandlerSet,
+    audit: &mut Vec<AuditEntry>,
+) -> Outcome<handlers::ExecResult<handlers::Captured>> {
+    let requests = Arc::new(Mutex::new(Some(Vec::new())));
+    let mut given: HandlerSet = Vec::with_capacity(grants.len());
+    for (name, handler) in grants {
+        let granted = match handler {
+            Handler::Destination(inner) => Handler::Destination(Arc::new(Recorded {
+                inner,
+                log: requests.clone(),
+            })),
+            Handler::Workspace(inner) => Handler::Workspace(Arc::new(RecordedWorkspace {
+                inner,
+                log: requests.clone(),
+            })),
+            other => other,
+        };
+        given.push((name, granted));
+    }
+    let names: Vec<&str> = given.iter().map(|(name, _)| name.as_str()).collect();
+    let detail = format!("{} with [{}]", argv.join(" "), names.join(", "));
+    let outcome = handler.exec_bytes(argv, given);
+    // What the command asked for while it ran comes before its own end.
+    audit.extend(requests.lock().unwrap().take().unwrap());
+    audit.push(entry(handler.describe(), "exec", detail, &outcome));
+    outcome
 }
 
 /// The engine every capOS program runs on.

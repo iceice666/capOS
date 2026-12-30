@@ -194,6 +194,9 @@ pub fn of_export(workspace: &dyn Workspace, changes: &Changes) -> Review {
             }
             return Ok(());
         }
+        if let Some(note) = workspace.review_note(change) {
+            parts.list("before", format!("{name} ({note})"));
+        }
         let sensitive = match change {
             Change::Remove { .. }
             | Change::Dir {
@@ -242,7 +245,7 @@ pub fn of_export(workspace: &dyn Workspace, changes: &Changes) -> Review {
                     Some(old) if *old == new => {
                         parts.list(
                             "same",
-                            format!("{name}{runnable} (written again, no change)"),
+                            format!("{name}{runnable} (same content)"),
                         );
                         return Ok(());
                     }
@@ -363,7 +366,7 @@ needs attention:
       `.envrc` on the host loads it, and direnv does that when a shell enters the directory
 changes:
   changed   src/main.rs
-  same      same.txt (written again, no change)
+  same      same.txt (same content)
   new       run.sh (runnable)
   changed   .envrc
   new       flake.nix

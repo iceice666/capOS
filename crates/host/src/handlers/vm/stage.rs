@@ -1,36 +1,73 @@
 //! Darwin cannot hand libkrun a directory through /proc/self/fd. Copy from
 //! the grant into a fresh sibling of control, never following source links.
 
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, File, Permissions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use cap_std::fs::Dir;
 
+#[derive(PartialEq)]
+pub(super) enum Node {
+    Directory(u64, u64, u32),
+    Link(PathBuf),
+    File(u32, [u8; 32]),
+}
+
+pub(super) type Tree = BTreeMap<PathBuf, Node>;
+
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn copy(grant: &OwnedFd, target: &Path) -> io::Result<()> {
+    walk(grant, Some(target), None)
+}
+
+// Capture the exact bytes copied for review. On revalidation, read the
+// grant again without creating another copy.
+pub(super) fn inspect(grant: &OwnedFd, target: Option<&Path>) -> io::Result<Tree> {
+    let mut tree = Tree::new();
+    walk(grant, target, Some(&mut tree))?;
+    Ok(tree)
+}
+
+fn walk(grant: &OwnedFd, target: Option<&Path>, tree: Option<&mut Tree>) -> io::Result<()> {
     let source = Dir::from_std_file(grant.try_clone()?.into());
     let mut budget = Budget {
         entries: 100_000,
         bytes: 2 * 1024 * 1024 * 1024,
+        target,
+        tree,
     };
-    budget.directory(&source, target, 128)
+    budget.directory(&source, Path::new(""), 128)
 }
 
-struct Budget {
+struct Budget<'a> {
+    target: Option<&'a Path>,
+    tree: Option<&'a mut Tree>,
     entries: usize,
     bytes: u64,
 }
 
-impl Budget {
-    fn directory(&mut self, source: &Dir, target: &Path, depth: usize) -> io::Result<()> {
+impl Budget<'_> {
+    fn directory(&mut self, source: &Dir, relative: &Path, depth: usize) -> io::Result<()> {
         if depth == 0 {
             return Err(io::Error::other("workspace nesting limit exceeded"));
         }
-        fs::create_dir(target)?;
+        if let Some(tree) = &mut self.tree {
+            let meta = source.try_clone()?.into_std_file().metadata()?;
+            tree.insert(
+                relative.to_owned(),
+                Node::Directory(meta.dev(), meta.ino(), meta.mode()),
+            );
+        }
+        if let Some(root) = self.target {
+            fs::create_dir(root.join(relative))?;
+        }
         for entry in source.entries()? {
             let entry = entry?;
             self.entries = self
@@ -38,10 +75,16 @@ impl Budget {
                 .checked_sub(1)
                 .ok_or_else(|| io::Error::other("workspace entry limit exceeded"))?;
             let name = entry.file_name();
-            let dest = target.join(&name);
+            let dest = relative.join(&name);
             let kind = entry.file_type()?;
             if kind.is_symlink() {
-                std::os::unix::fs::symlink(source.read_link_contents(&name)?, dest)?;
+                let link = source.read_link_contents(&name)?;
+                if let Some(root) = self.target {
+                    std::os::unix::fs::symlink(&link, root.join(&dest))?;
+                }
+                if let Some(tree) = &mut self.tree {
+                    tree.insert(dest, Node::Link(link));
+                }
                 continue;
             }
             if !kind.is_dir() && !kind.is_file() {
@@ -63,14 +106,35 @@ impl Budget {
             if meta.is_dir() {
                 self.directory(&Dir::from_std_file(file), &dest, depth - 1)?;
             } else if meta.is_file() {
-                let mut output = File::create_new(dest)?;
-                let size = io::copy(&mut file.take(self.bytes + 1), &mut output)?;
-                self.bytes = self
-                    .bytes
-                    .checked_sub(size)
-                    .ok_or_else(|| io::Error::other("workspace byte limit exceeded"))?;
-                output
-                    .set_permissions(Permissions::from_mode(meta.permissions().mode() & 0o777))?;
+                let mut output = self
+                    .target
+                    .map(|root| File::create_new(root.join(&dest)))
+                    .transpose()?;
+                let mut digest = self.tree.as_ref().map(|_| Sha256::new());
+                let mut input = file;
+                let mut buffer = vec![0; 32768];
+                loop {
+                    let n = input.read(&mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    self.bytes = self
+                        .bytes
+                        .checked_sub(n as u64)
+                        .ok_or_else(|| io::Error::other("workspace byte limit exceeded"))?;
+                    if let Some(output) = &mut output {
+                        output.write_all(&buffer[..n])?;
+                    }
+                    if let Some(hash) = &mut digest {
+                        hash.update(&buffer[..n]);
+                    }
+                }
+                if let Some(output) = output {
+                    output.set_permissions(Permissions::from_mode(meta.mode() & 0o777))?;
+                }
+                if let (Some(tree), Some(hash)) = (&mut self.tree, digest) {
+                    tree.insert(dest, Node::File(meta.mode(), hash.finalize().into()));
+                }
             } else {
                 return Err(io::Error::other("unsupported workspace file type"));
             }
@@ -122,14 +186,12 @@ mod tests {
         let dir = Dir::from_std_file(File::open(&input).unwrap());
         fs::write(input.join("data"), "abc").unwrap();
         let mut budget = Budget {
+            target: Some(&temp.path().join("large")),
+            tree: None,
             entries: 2,
             bytes: 2,
         };
-        assert!(
-            budget
-                .directory(&dir, &temp.path().join("large"), 2)
-                .is_err()
-        );
+        assert!(budget.directory(&dir, Path::new(""), 2).is_err());
         let _socket = UnixListener::bind(input.join("socket")).unwrap();
         assert!(copy(&dir.into_std_file().into(), &temp.path().join("special")).is_err());
     }

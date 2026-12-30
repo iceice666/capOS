@@ -77,6 +77,20 @@ impl Seen {
     }
 }
 
+/// Deterministic, dependency-free tarball for the local npm registry.
+pub fn npm_package() -> Vec<u8> {
+    let mut archive = tar::Builder::new(Vec::new());
+    let manifest = br#"{"name":"fixture","version":"1.0.0","scripts":{"install":"test -z \"$HTTPS_PROXY\" && touch offline-install"}}"#;
+    let mut header = tar::Header::new_ustar();
+    header.set_size(manifest.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    archive
+        .append_data(&mut header, "package/package.json", &manifest[..])
+        .unwrap();
+    archive.into_inner().unwrap()
+}
+
 /// A local server that stands for a site on the internet. It records every
 /// request and answers `METHOD PATH`, followed by the request body when
 /// there is a short one, or by its size when it is long. Some paths answer
@@ -351,7 +365,20 @@ fn answer<S: Read + Write>(stream: S, log: &Mutex<Vec<Seen>>, gate: &Gate) -> io
     let count = |prefix: &str| -> Option<usize> { seen.path.strip_prefix(prefix)?.parse().ok() };
     let ok = "HTTP/1.1 200 OK\r\nX-Upstream: yes\r\nConnection: close\r\n";
 
-    if seen.path == "/pkg/redirect" {
+    if matches!(seen.path.as_str(), "/pkg/fixture.tgz" | "/pkg/corrupt.tgz") {
+        let mut bytes = npm_package();
+        if seen.path == "/pkg/corrupt.tgz" {
+            bytes.extend_from_slice(&[0; 512]);
+        }
+        write!(
+            stream,
+            "{ok}Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            bytes.len()
+        )?;
+        stream.write_all(&bytes)?;
+    } else if seen.path == "/pkg/download.tgz" {
+        stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /pkg/fixture.tgz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+    } else if seen.path == "/pkg/redirect" {
         stream.write_all(
             b"HTTP/1.1 302 Found\r\nLocation: /secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )?;
