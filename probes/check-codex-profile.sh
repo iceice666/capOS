@@ -25,7 +25,7 @@ mkdir -p "$HOME/.local/bin" "$DIRENV_CONFIG/lib" "$HOME/.codex" "$base/project/s
 mkdir -m 700 "$HOME/.config/capos"
 ln -s "$cli" "$HOME/.local/bin/capos"
 cp integrations/direnv/capos.sh "$DIRENV_CONFIG/lib/"
-cp .envrc capos.toml "$base/project/"
+cp .envrc capos.toml flake.nix flake.lock "$base/project/"
 echo 'model = "gpt-5.5"' > "$HOME/.codex/config.toml"
 cat > "$HOME/.config/capos/catalog.toml" <<TOML
 [codex.review]
@@ -48,6 +48,8 @@ if [[ -n "${DIRENV_REQUIRED:-}" ]]; then
     direnv allow
     eval "$(direnv export bash)"
 fi
+# direnv can continue loading the rest of .envrc after a failed use flake.
+test -e .direnv/flake-profile
 bin=$("$cli" activate)
 cd subdir
 test "$(command -v codex)" = "$bin/codex"
