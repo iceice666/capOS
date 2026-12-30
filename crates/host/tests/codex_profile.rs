@@ -145,6 +145,39 @@ timeout = 15
         );
         PathBuf::from(self.ok(&["activate"])).join("capos-codex")
     }
+
+    fn review_session(&self, script: &str, timing: &str) -> Command {
+        fs::write(&self.binary, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+        fs::write(
+            self.private.join("catalog.toml"),
+            format!(
+                r#"[codex.review]
+command = "capos-codex"
+binary = "{}"
+subscription = false
+review = true
+{timing}
+"#,
+                self.binary.display()
+            ),
+        )
+        .unwrap();
+        self.authorize();
+        let mut cmd = self.cli();
+        cmd.env("OPENAI_API_KEY", "fixture-only")
+            .args(["codex", "--profile", "review"]);
+        cmd
+    }
+
+    fn assert_no_changes(&self) {
+        for entry in fs::read_dir(&self.private).unwrap() {
+            let file = entry.unwrap().file_name();
+            assert!(
+                !file.as_encoded_bytes().starts_with(b"changes-"),
+                "{file:?}"
+            );
+        }
+    }
 }
 
 fn rejected(output: Output, reason: &str) {
@@ -197,6 +230,182 @@ fn offline_profile_stages_the_project_and_binds_reviews_to_approval() {
 }
 
 #[test]
+fn failed_review_keeps_edits_for_this_project_and_preserves_the_exit_code() {
+    let f = Fixture::new();
+    let output = f
+        .review_session("echo partial > notes; exit 17", "tty = false")
+        .args(["--", "edit"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    let log = String::from_utf8(output.stderr).unwrap();
+    let id = log
+        .lines()
+        .find_map(|line| line.strip_prefix("capos: saved change set "))
+        .unwrap_or_else(|| panic!("{log}"));
+    let listing = f.ok(&["list"]);
+    assert!(
+        listing.contains(id) && listing.contains("incomplete"),
+        "{listing}"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("notes")).unwrap(),
+        "original\n"
+    );
+    let diff = f
+        .cli()
+        .current_dir(f.root.join("src"))
+        .args(["diff", "latest"])
+        .output()
+        .unwrap();
+    assert!(diff.status.success(), "{diff:?}");
+    assert!(String::from_utf8_lossy(&diff.stdout).contains("+partial"));
+    rejected(
+        f.cli()
+            .current_dir(f.tmp.path().join("home"))
+            .args(["diff", "latest"])
+            .output()
+            .unwrap(),
+        "no change sets",
+    );
+    let log = terminal(f.cli().args(["apply", "latest"]), "allow?", b"y\n", 0);
+    assert!(log.contains("+partial"), "{log}");
+    assert_eq!(
+        fs::read_to_string(f.root.join("notes")).unwrap(),
+        "partial\n"
+    );
+    f.assert_no_changes();
+}
+
+#[test]
+fn timed_out_review_keeps_the_last_edit_for_review() {
+    let f = Fixture::new();
+    let output = f
+        .review_session(
+            "echo unsaved > notes; exec /bin/sleep 15",
+            "tty = false\ntimeout = 3",
+        )
+        .args(["--", "edit"])
+        .output()
+        .unwrap();
+    rejected(output, "timed out");
+    assert!(f.ok(&["diff", "latest"]).contains("+unsaved"));
+}
+
+#[test]
+fn failed_review_without_edits_and_failed_offline_checks_leave_no_change_set() {
+    let f = Fixture::new();
+    for (script, args) in [
+        ("exit 17", &["--", "edit"][..]),
+        ("echo check > notes; exit 17", &["--check"][..]),
+    ] {
+        let output = f
+            .review_session(script, "tty = false")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(17), "{output:?}");
+        f.assert_no_changes();
+    }
+}
+
+/// Connect all three streams to one PTY. Wait until the intended reader is ready
+/// before sending the escape key or approving an export.
+fn terminal(cmd: &mut Command, prompt: &str, reply: &[u8], code: i32) -> String {
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::ptr::null_mut;
+    use std::time::{Duration, Instant};
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty initializes two owned descriptors on success, with default
+    // terminal settings and no output buffer for the device name.
+    let (mut master, slave) = unsafe {
+        assert_eq!(
+            libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()),
+            0
+        );
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    let mut child = cmd
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut bytes = Vec::new();
+    let mut sent = false;
+    loop {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("stalled terminal: {}", String::from_utf8_lossy(&bytes));
+        }
+        let mut fd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd borrows the live master descriptor.
+        if unsafe { libc::poll(&mut fd, 1, 50) } > 0 {
+            let mut buf = [0; 4096];
+            let n = master.read(&mut buf).unwrap();
+            bytes.extend_from_slice(&buf[..n]);
+            if !sent && String::from_utf8_lossy(&bytes).contains(prompt) {
+                master.write_all(reply).unwrap();
+                sent = true;
+            }
+        } else if child.try_wait().unwrap().is_some() {
+            break;
+        }
+    }
+    let log = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(sent, "{log}");
+    assert_eq!(child.wait().unwrap().code(), Some(code), "{log}");
+    log
+}
+
+#[test]
+fn an_interactive_review_renews_its_idle_deadline_and_saves_on_timeout() {
+    let f = Fixture::new();
+    let script = r#"
+for i in 1 2 3 4; do
+    echo working
+    /bin/sleep 1
+done
+echo completed > notes
+echo waiting
+exec /bin/sleep 15
+"#;
+    let log = terminal(
+        &mut f.review_session(script, "tty = true\nidle_timeout = 3"),
+        "waiting",
+        b"",
+        2,
+    );
+    assert!(log.contains("timed out"), "{log}");
+    assert!(f.ok(&["diff", "latest"]).contains("+completed"));
+}
+
+#[test]
+fn explicit_terminal_abort_discards_edits() {
+    let f = Fixture::new();
+    let log = terminal(
+        &mut f.review_session(
+            "echo edit > notes; echo waiting; exec /bin/sleep 5",
+            "tty = true",
+        ),
+        "waiting",
+        &[0x1d],
+        2,
+    );
+    assert!(log.contains("interrupted"), "{log}");
+    f.assert_no_changes();
+}
+
+#[test]
 fn profile_rejects_direct_cli_overrides_and_multiple_prompts() {
     let f = Fixture::new();
     let wrapper = f.approve();
@@ -205,6 +414,7 @@ fn profile_rejects_direct_cli_overrides_and_multiple_prompts() {
         ("--model", "gpt-5.4-mini"),
         ("--max-requests", "2"),
         ("--timeout", "600"),
+        ("--idle-timeout", "600"),
     ] {
         let output = f
             .cli()
@@ -219,6 +429,24 @@ fn profile_rejects_direct_cli_overrides_and_multiple_prompts() {
         .output()
         .unwrap();
     rejected(output, "unexpected argument");
+}
+
+#[test]
+fn idle_limits_require_an_interactive_profile_and_a_single_positive_deadline() {
+    let f = Fixture::new();
+    let path = f.private.join("catalog.toml");
+    let catalog = fs::read_to_string(&path).unwrap();
+    for (tty, limits) in [
+        (false, "idle_timeout = 5"),
+        (true, "idle_timeout = 0"),
+        (true, "timeout = 15\nidle_timeout = 5"),
+    ] {
+        let policy = catalog
+            .replace("tty = false", &format!("tty = {tty}"))
+            .replace("timeout = 15", limits);
+        fs::write(&path, policy).unwrap();
+        rejected(f.cli().arg("plan").output().unwrap(), "idle_timeout");
+    }
 }
 
 #[test]

@@ -108,10 +108,13 @@ enum Command {
     /// Run Codex CLI in macOS Seatbelt with only OpenAI Responses inference.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Codex(codex::Options),
-    /// Preview a saved change set against its original workspace.
+    /// List saved change sets in the private directory, newest first.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    List,
+    /// Preview a change set by ID, or use "latest" in the current project.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Diff { id: String },
-    /// Review and apply a saved change set on the terminal.
+    /// Review and apply a change set by ID, or use "latest" in the current project.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Apply { id: String },
     /// Delete a saved change set without touching its workspace.
@@ -237,10 +240,12 @@ enum Approve {
 }
 
 fn main() -> ExitCode {
+    use std::io::Write;
+
     match real_main() {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            let _ = writeln!(std::io::stderr().lock(), "error: {error:#}");
             ExitCode::from(2)
         }
     }
@@ -332,6 +337,8 @@ fn real_main() -> Result<ExitCode> {
         Command::Claude(options) => claude::run(cli.config_dir, options),
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         Command::Codex(options) => codex::run(cli.config_dir, options),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::List => changeset::list(cli.config_dir),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Diff { id } => changeset::run(cli.config_dir, id, changeset::Action::Diff),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -528,12 +535,13 @@ fn execute_vm(
     let result = runtime::execute(executor, argv, grants, &mut audit);
     for entry in audit {
         // Command arguments can contain secrets.
-        eprintln!(
+        writeln!(
+            std::io::stderr().lock(),
             "{} on {}: {}",
             entry.operation,
             capos::handlers::review::shown_name(&entry.capability),
             capos::handlers::review::shown_name(&entry.outcome)
-        );
+        )?;
     }
     let result = result?;
     for refusal in &result.refused {

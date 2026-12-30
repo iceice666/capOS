@@ -24,6 +24,7 @@ fn profiles_accept_only_a_project_offline_check_and_one_literal_prompt() {
         "--inherit-config",
         "--model=test",
         "--timeout=10",
+        "--idle-timeout=10",
         "--max-requests=2",
     ] {
         assert!(
@@ -38,6 +39,22 @@ fn profiles_accept_only_a_project_offline_check_and_one_literal_prompt() {
     };
     assert_eq!(options.prompt.as_deref(), Some("--subscription"));
     assert!(!options.subscription);
+}
+
+#[test]
+fn idle_limit_requires_a_terminal_and_excludes_a_fixed_deadline() {
+    let parse = |args: &[&str]| {
+        crate::Cli::try_parse_from(
+            ["capos", "codex", "--native"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    assert!(parse(&["--tty", "--idle-timeout=3600"]).is_ok());
+    assert!(parse(&["--tty", "--timeout=15"]).is_ok());
+    assert!(parse(&["--idle-timeout=15"]).is_err());
+    assert!(parse(&["--tty", "--idle-timeout=0"]).is_err());
+    assert!(parse(&["--tty", "--timeout=5", "--idle-timeout=10"]).is_err());
 }
 
 struct ShellCheck {
@@ -167,6 +184,8 @@ fn check_shell(tools: Option<tools::DevTools>, command: &'static str) {
             tty: false,
         },
         timeout: Duration::from_secs(20),
+        idle_timeout: None,
+        aborted: AtomicBool::new(false),
         interrupts: Interrupts::install().unwrap(),
     };
     let work = session.root.path().join("scratch/work");

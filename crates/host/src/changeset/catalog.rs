@@ -1,0 +1,226 @@
+//! Discover immutable exports in the private directory. Selection grants no
+//! access to a workspace. The chosen ID still goes through the locked review.
+use super::*;
+
+struct Entry {
+    id: String,
+    record: Record,
+    modified: SystemTime,
+}
+
+impl Entry {
+    fn scope(&self) -> &Path {
+        match &self.record.approval {
+            Some(app) => &app.project,
+            None => &self.record.target,
+        }
+    }
+
+    fn saved(&self) -> (u64, SystemTime) {
+        // Older headers have only second precision.
+        (self.record.created, self.modified)
+    }
+
+    fn line(&self, time: u64) -> String {
+        let record = &self.record;
+        let status = if record.valid_at(time) {
+            let left = TTL - (time - record.created);
+            format!(
+                "expires in {}h {:02}m {:02}s",
+                left / 3600,
+                left / 60 % 60,
+                left % 60
+            )
+        } else {
+            "expired".to_owned()
+        };
+        let warning = if record.incomplete {
+            "incomplete | "
+        } else {
+            ""
+        };
+        let target = review::shown_name(&record.target.to_string_lossy());
+        format!("{}  {warning}{status}  {target}", self.id)
+    }
+}
+
+fn inspect(path: &Path, id: &str) -> Result<Entry> {
+    let mut file = open_set(path)?;
+    verify(&mut file, id)?;
+    let record = header(&mut BufReader::new(&file))?;
+    Ok(Entry {
+        id: id.to_owned(),
+        record,
+        modified: file.metadata()?.modified()?,
+    })
+}
+
+fn scan(config: &Path, mut unreadable: impl FnMut(&str) -> Result<()>) -> Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    for dirent in fs::read_dir(config)? {
+        let dirent = dirent?;
+        let name = dirent.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("changes-"))
+            .filter(|id| valid_id(id))
+        else {
+            continue;
+        };
+        match inspect(&dirent.path(), id) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => unreadable(id)?,
+        }
+    }
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.saved()));
+    Ok(entries)
+}
+
+pub fn list(config: Option<PathBuf>) -> Result<ExitCode> {
+    let config = profile::private_dir(config)?;
+    let mut damaged = false;
+    let entries = scan(&config, |id| {
+        println!("{id}  damaged or unreadable");
+        damaged = true;
+        Ok(())
+    })?;
+    if entries.is_empty() && !damaged {
+        eprintln!("No saved change sets.");
+    }
+    let time = now()?;
+    for entry in entries {
+        println!("{}", entry.line(time));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(super) fn latest(config: &Path, current: &Path) -> Result<String> {
+    // A broken header may belong to the newest set. Never silently substitute
+    // an older set, even when its workspace still matches.
+    let entries = scan(config, |id| {
+        anyhow::bail!("damaged or unreadable change set {id}; run capos list and specify an ID")
+    })?;
+    let missing = "no change sets for the current project or workspace; run capos list";
+    // A nested repository or capOS project is its own scope even when it
+    // has no saved sets. Never fall back to a parent after a conflict.
+    for root in current.ancestors() {
+        let mut matches = entries.iter().filter(|e| e.scope() == root);
+        if let Some(first) = matches.next() {
+            ensure!(
+                matches
+                    .next()
+                    .is_none_or(|other| other.saved() != first.saved()),
+                "ambiguous latest change set; run capos list and specify an ID"
+            );
+            return Ok(first.id.clone());
+        }
+        for marker in ["capos.toml", ".git"] {
+            match root.join(marker).symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+                Ok(_) => anyhow::bail!(missing),
+            }
+        }
+    }
+    anyhow::bail!(missing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn example(root: &Path, created: u64) -> Record {
+        Record {
+            target: root.to_owned(),
+            approval: None,
+            codex: true,
+            incomplete: false,
+            baseline: String::new(),
+            created,
+        }
+    }
+
+    #[test]
+    fn latest_respects_nested_project_boundaries_and_profile_workspaces() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path();
+        let root = config.join("repo");
+        let sub = root.join("src");
+        let nested = sub.join("nested");
+        fs::create_dir_all(&nested)?;
+        fs::create_dir(nested.join(".git"))?;
+        fs::write(root.join("capos.toml"), "")?;
+        let older = example(&root, 1).save(config, &mut io::empty())?;
+        example(&config.join("repo2"), 99).save(config, &mut io::empty())?;
+        assert_eq!(latest(config, &sub)?, older);
+        assert!(latest(config, &nested).is_err());
+        assert!(latest(config, config).is_err());
+
+        let mut profile = example(&sub, 2);
+        profile.approval = Some(Approval {
+            project: root.clone(),
+            name: "edit".into(),
+            token: "private".into(),
+        });
+        let newer = profile.save(config, &mut io::empty())?;
+        assert_eq!(latest(config, &root)?, newer);
+        assert_eq!(latest(config, &sub)?, newer);
+        let direct = example(&sub, 1).save(config, &mut io::empty())?;
+        assert_eq!(latest(config, &sub)?, direct);
+        assert_eq!(latest(config, &root)?, newer);
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_or_linked_sets_cannot_redirect_latest_to_an_older_export() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path();
+        let project = config.join("project");
+        let older = example(&project, 1).save(config, &mut io::empty())?;
+        let newer = example(&project, 2).save(config, &mut io::empty())?;
+        let path = config.join(format!("changes-{newer}"));
+        fs::write(&path, "broken")?;
+        fs::write(config.join("changes-bad-name"), "unrelated")?;
+        assert!(latest(config, &project).is_err());
+        let mut unreadable = Vec::new();
+        let intact = scan(config, |id| {
+            unreadable.push(id.to_owned());
+            Ok(())
+        })?;
+        assert_eq!(unreadable, [newer]);
+        assert_eq!(intact.len(), 1);
+        assert_eq!(intact[0].id, older);
+        fs::remove_file(&path)?;
+        symlink(config.join(format!("changes-{older}")), &path)?;
+        assert!(latest(config, &project).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn listing_preserves_old_headers_and_marks_incomplete_and_expired_exports() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut old = &br#"{"target":"/old","approval":null,"baseline":"hash","created":1}
+"#[..];
+        let record = header(&mut old)?;
+        assert!(!record.incomplete);
+        assert!(!record.codex);
+        record.save(tmp.path(), &mut io::empty())?;
+        let mut pending = example(Path::new("/new\nfile"), 1 + TTL);
+        pending.incomplete = true;
+        pending.approval = Some(Approval {
+            project: pending.target.clone(),
+            name: "edit".into(),
+            token: "private".into(),
+        });
+        let id = pending.save(tmp.path(), &mut io::empty())?;
+        let entries = scan(tmp.path(), |_| anyhow::bail!("unexpected unreadable set"))?;
+        let line = entries[0].line(1 + TTL);
+        assert!(line.starts_with(&id));
+        assert!(line.contains("incomplete"));
+        assert!(line.contains("expires in 24h"));
+        assert!(!line.contains("private") && !line.contains('\n'));
+        assert!(entries[1].line(1 + TTL).contains("expired"));
+        Ok(())
+    }
+}

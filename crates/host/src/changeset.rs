@@ -18,6 +18,9 @@ use sha2::{Digest, Sha256};
 
 use super::profile::{self, Profile};
 
+mod catalog;
+pub use catalog::list;
+
 const HEADER_LIMIT: u64 = 64 * 1024;
 const TTL: u64 = 24 * 3600;
 
@@ -34,6 +37,8 @@ struct Record {
     approval: Option<Approval>,
     #[serde(default)]
     codex: bool,
+    #[serde(default)]
+    incomplete: bool,
     baseline: String,
     created: u64,
 }
@@ -66,13 +71,12 @@ impl Record {
         Ok(id)
     }
 
+    fn valid_at(&self, time: u64) -> bool {
+        time.checked_sub(self.created).is_some_and(|age| age < TTL)
+    }
+
     fn grant(&self, config: &Path) -> Result<DirWorkspace> {
-        ensure!(
-            now()?
-                .checked_sub(self.created)
-                .is_some_and(|age| age < TTL),
-            "expired change set"
-        );
+        ensure!(self.valid_at(now()?), "expired change set");
         let config = profile::config_path(Some(config.to_owned()), &self.target.canonicalize()?)?;
         if let Some(app) = &self.approval {
             let (path, grant) = Profile::load(Some(config), app.project.clone())?
@@ -86,7 +90,10 @@ impl Record {
 }
 
 #[derive(Default)]
-pub struct Receipt(Arc<OnceLock<String>>);
+pub struct Receipt {
+    id: Arc<OnceLock<String>>,
+    incomplete: bool,
+}
 
 impl Receipt {
     pub fn capture(
@@ -109,13 +116,15 @@ impl Receipt {
         codex: bool,
     ) -> Arc<dyn Workspace> {
         let baseline = snapshot.fingerprint();
-        let receipt = self.0.clone();
+        let receipt = self.id.clone();
+        let incomplete = self.incomplete;
         snapshot.defer(move |archive| {
             let mut save = || -> Result<String> {
                 Record {
                     target: target.clone(),
                     approval: approval.clone(),
                     codex,
+                    incomplete,
                     baseline: baseline.clone(),
                     created: now()?,
                 }
@@ -129,8 +138,15 @@ impl Receipt {
     }
 
     pub fn report(&self) {
-        if let Some(id) = self.0.get() {
-            eprintln!("\ncapos: saved change set {id}");
+        if let Some(id) = self.id.get() {
+            let mut err = io::stderr().lock();
+            if self.incomplete {
+                let _ = writeln!(
+                    err,
+                    "\ncapos: warning: session failed, saved changes may be incomplete"
+                );
+            }
+            let _ = writeln!(err, "\ncapos: saved change set {id}");
         }
     }
 }
@@ -155,13 +171,20 @@ impl NativeReview {
         })
     }
 
-    pub fn save(self, approval: Option<Approval>) -> Result<()> {
+    pub fn save(self, approval: Option<Approval>, incomplete: bool) -> Result<()> {
         let changes = self.snapshot.codex_changes()?;
         if !changes.is_empty() {
-            let receipt = Receipt::default();
+            let receipt = Receipt {
+                incomplete,
+                ..Receipt::default()
+            };
             receipt
                 .attach(self.config, self.target, self.snapshot, approval, true)
                 .export(&changes)?;
+            let _ = writeln!(
+                io::stderr().lock(),
+                "\ncapos: from the project, run `capos diff latest` or `capos apply latest`"
+            );
             receipt.report();
         }
         Ok(())
@@ -174,41 +197,63 @@ pub enum Action {
     Discard,
 }
 
-pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCode> {
-    ensure!(
-        id.len() == 64
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-        "invalid change set ID"
-    );
-    let config = profile::private_dir(config)?;
-    let path = config.join(format!("changes-{id}"));
-    let mut file = OpenOptions::new()
+fn valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn open_set(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)?;
-    file.try_lock().context("change set is busy")?;
-    let meta = file.metadata()?;
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "invalid change set file");
+    Ok(file)
+}
+
+fn verify(file: &mut File, id: &str) -> Result<()> {
     ensure!(
-        meta.is_file() && meta.ino() == path.symlink_metadata()?.ino(),
-        "invalid change set file"
+        file.metadata()?.len() <= HEADER_LIMIT + 256 * 1024 * 1024 && digest(file)? == id,
+        "damaged change set"
+    );
+    Ok(())
+}
+
+fn header(reader: &mut impl BufRead) -> Result<Record> {
+    let mut header = Vec::new();
+    reader.take(HEADER_LIMIT).read_until(b'\n', &mut header)?;
+    ensure!(header.last() == Some(&b'\n'), "invalid change set header");
+    Ok(serde_json::from_slice(&header)?)
+}
+
+pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCode> {
+    let latest = id == "latest" && !matches!(action, Action::Discard);
+    ensure!(latest || valid_id(&id), "invalid change set ID");
+    let config = profile::private_dir(config)?;
+    let id = if latest {
+        catalog::latest(&config, &std::env::current_dir()?.canonicalize()?)?
+    } else {
+        id
+    };
+    let path = config.join(format!("changes-{id}"));
+    let mut file = open_set(&path)?;
+    file.try_lock().context("change set is busy")?;
+    ensure!(
+        file.metadata()?.ino() == path.symlink_metadata()?.ino(),
+        "change set changed"
     );
     if matches!(action, Action::Discard) {
         fs::remove_file(path)?;
         return Ok(ExitCode::SUCCESS);
     }
-    ensure!(
-        meta.len() <= HEADER_LIMIT + 256 * 1024 * 1024 && digest(&mut file)? == id,
-        "damaged change set"
-    );
+    verify(&mut file, &id)?;
     let mut reader = BufReader::new(&file);
-    let mut header = Vec::new();
-    (&mut reader)
-        .take(HEADER_LIMIT)
-        .read_until(b'\n', &mut header)?;
-    ensure!(header.last() == Some(&b'\n'), "invalid change set header");
-    let record: Record = serde_json::from_slice(&header)?;
+    let record = header(&mut reader)?;
+    if record.incomplete {
+        eprintln!("capos: warning: session failed, saved changes may be incomplete");
+    }
     let grant = record.grant(&config)?;
     let snapshot = if record.codex {
         Snapshot::capture_codex(grant, &record.target, None)?
@@ -280,7 +325,7 @@ mod tests {
         let review = NativeReview::stage(Some(config.clone()), &project, &work)?;
         assert!(!work.join(".aws").exists());
         fs::write(work.join("file"), "changed\n")?;
-        review.save(None)?;
+        review.save(None, false)?;
         assert_eq!(fs::read(project.join("file"))?, b"host\n");
         let file = fs::read_dir(&config)?.next().unwrap()?;
         let name = file.file_name();
@@ -308,6 +353,7 @@ mod tests {
         fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
         let record = Record {
             codex: false,
+            incomplete: false,
             target: config.join("missing"),
             approval: None,
             baseline: String::new(),

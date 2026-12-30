@@ -47,6 +47,7 @@ subscription = true
 inherit_config = true
 review = true
 tty = true
+idle_timeout = 3600
 
 [claude.read]
 command = "claude"
@@ -54,7 +55,9 @@ binary = "/opt/homebrew/bin/claude"
 tty = true
 ```
 
-Codex 設定等同於在專案根目錄執行 `capos codex --native --subscription --inherit-config --project . --review --tty`。可在私人設定加上 `model`、`max_requests` 和 `timeout`。逾時預設及上限為 600 秒，預設不限制請求次數。[Claude 原生 profile](claude-code.md#從專案直接執行-claude) 使用鑰匙圈登入，提供唯讀工具。其他專案若只需要 Codex，專案檔寫 `codex = ["review"]` 即可。
+Codex 設定等同於在專案根目錄執行 `capos codex --native --subscription --inherit-config --project . --review --tty`。可在私人設定加上 `model` 和 `max_requests`，預設不限制請求次數。[Claude 原生 profile](claude-code.md#從專案直接執行-claude) 使用鑰匙圈登入，提供唯讀工具。其他專案若只需要 Codex，專案檔寫 `codex = ["review"]` 即可。
+
+互動式 Codex 預設連續閒置 3600 秒後停止。`idle_timeout` 只適用於 `tty = true`，單位為秒，必須是正整數。終端輸入、輸出及自動畫面更新都會重新計時，因此有持續輸出的程式可以一直執行。若需要固定總時限，可改用 `timeout`（1 到 600 秒），兩者不能並用。已明列 `timeout` 的 profile 保留原本的總時限。非互動模式和 profile 的 `--check` 預設執行上限仍為 600 秒。
 
 請用專案外安裝的 capos，例如 `~/.local/bin/capos`，執行以下命令。私人設定目錄須為 0700。先檢查 `plan` 列出的所有指令、專案路徑、登入方式和連線目的地，再將 `FINGERPRINT` 換成該份計畫的完整指紋。
 
@@ -132,17 +135,18 @@ printf '%s\n' '說明如何測試這個函式' | target/debug/capos codex --nati
 
 - 未指定專案時工作區為空。單次提示須放在 `--` 後，以一個參數傳入。管線與互動模式互斥。
 - 子程序可以用系統 shell 和工具讀寫副本。可用 `sh tests.sh` 跑只依賴系統工具的測試。`--tty` 提供 Codex 互動介面。模型執行的命令使用管線，無法另開虛擬終端。主機的 Cargo、套件快取及完整開發環境不會自動掛入。
-- 用 `/exit` 正常結束。Ctrl-C 交給 Codex，Ctrl-] 強制停止。預設及最長時間為 600 秒，可用 `--timeout` 縮短。副本、工具設定和對話都會清除，請忽略 Codex 的 resume 提示。
-- 只有搭配 `--project PATH --review` 且正常退出、確有檔案變更時才會印出 `saved change set` 和 ID。若失敗、逾時或中斷就丟棄修改。離線檢查還須有成功的本機推論請求。未用 `--review` 時一律丟棄修改。
+- 用 `/exit` 正常結束。Ctrl-C 交給 Codex，**Ctrl-] 會強制停止並丟棄這次修改**。直接啟動時可指定 `--tty --idle-timeout 3600`，或用 `--timeout` 設定固定總時限。副本、工具設定和對話都會清除，請忽略 Codex 的 resume 提示。
+- 使用上述 `review` profile 或 `--project PATH --review`，有檔案變更時會印出 `saved change set` 和 ID。逾時、程式異常退出或終端斷線時，capOS 會嘗試保存已寫入副本的修改，標記為 `incomplete` 並保留失敗狀態。請特別檢查未寫完的檔案。強制殺掉 capOS 本身、斷電或磁碟寫入失敗都可能無法保存。離線 `--check` 只在成功結束並通過本機推論驗證時保存。未啟用審閱時一律丟棄修改。
 
-以下將 `ID` 換成剛才的變更集 ID。先看差異，再決定套用或放棄。
+回到主機的專案目錄或子目錄後，先查看變更集，再於終端確認套用。
 
 ```sh
-target/debug/capos diff ID
-target/debug/capos apply ID
-# 或放棄
-target/debug/capos discard ID
+capos list
+capos diff latest
+capos apply latest
 ```
+
+`list` 列出私人目錄中的變更集，`latest` 依目前所在專案選取。每次呼叫都會重新查找，若同時有多個工作階段，建議用 `capos diff ID` 和 `capos apply ID` 指定同一份變更。放棄修改須用 `capos discard ID`，請將 `ID` 換成完整的 64 位十六進位值。
 
 變更集保存在專案外的私人目錄。第一次審閱會建立 `~/.config/capos`，既有目錄需屬於自己且權限為 0700。可用全域 `--config-dir` 指定既有的私人絕對路徑，後續動作須用同一目錄。變更集 24 小時內有效，過期後仍需主動丟棄。套用時會在終端審閱，可排除部分檔案。若可見的原始內容已變更，capOS 會拒絕套用。
 

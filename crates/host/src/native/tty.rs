@@ -130,7 +130,9 @@ impl Terminal {
         &self.slave_path
     }
 
-    pub(super) fn pump(&mut self) -> io::Result<()> {
+    /// Report only fresh input or output bytes. Poll wakeups and window
+    /// changes alone do not reset the session's idle timer.
+    pub(super) fn pump(&mut self) -> io::Result<bool> {
         let mut size = window(self.host.as_raw_fd())?;
         if (size.ws_row, size.ws_col) != (self.size.ws_row, self.size.ws_col) {
             // SAFETY: this ioctl reads one winsize and signals the PTY's foreground group.
@@ -164,7 +166,7 @@ impl Terminal {
         let _ = (&self.host).write(b"\x1b[?2026l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1049l\x1b[?25h\x1b[0m\r\n");
     }
 
-    fn forward(&mut self, finishing: bool) -> io::Result<()> {
+    fn forward(&mut self, finishing: bool) -> io::Result<bool> {
         let mut fds = [
             watch(&self.host, !finishing && !self.eof, !self.output.is_empty()),
             watch(
@@ -177,11 +179,12 @@ impl Terminal {
         if unsafe { libc::poll(fds.as_mut_ptr(), 2, 20) } < 0 {
             let error = io::Error::last_os_error();
             return if error.kind() == io::ErrorKind::Interrupted {
-                Ok(())
+                Ok(false)
             } else {
                 Err(error)
             };
         }
+        let mut activity = false;
         let [host, master] = fds.map(|fd| fd.revents);
         if host & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
             || master & libc::POLLNVAL != 0
@@ -195,7 +198,10 @@ impl Terminal {
             let mut chunk = [0; CHUNK];
             match available((&self.master).read(&mut chunk)) {
                 Ok(Some(0)) => self.eof = true,
-                Ok(Some(n)) => self.output.extend_from_slice(&chunk[..n]),
+                Ok(Some(n)) => {
+                    self.output.extend_from_slice(&chunk[..n]);
+                    activity = true;
+                }
                 Ok(None) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => self.eof = true,
                 Err(e) => return Err(e),
@@ -204,14 +210,13 @@ impl Terminal {
         if host & libc::POLLIN != 0 {
             let mut chunk = [0; CHUNK];
             if let Some(n) = available((&self.host).read(&mut chunk))? {
-                if n == 0 || chunk[..n].contains(&ESCAPE) {
-                    return Err(io::Error::other("native terminal interrupted"));
-                }
+                check_input(&chunk[..n])?;
                 // Keep reading for Ctrl-] even if the child stops accepting input.
                 if self.input.len() + n > 64 * 1024 {
                     return Err(io::Error::other("native terminal input stalled"));
                 }
                 self.input.extend_from_slice(&chunk[..n]);
+                activity = true;
             }
         }
         if self.eof || master & (libc::POLLERR | libc::POLLHUP) != 0 {
@@ -221,8 +226,18 @@ impl Terminal {
         } else if master & libc::POLLOUT != 0 {
             flush(&self.master, &mut self.input)?;
         }
-        Ok(())
+        Ok(activity)
     }
+}
+
+fn check_input(bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Err(io::Error::other("native terminal disconnected"));
+    }
+    if bytes.contains(&ESCAPE) {
+        return Err(io::Error::other(super::Aborted));
+    }
+    Ok(())
 }
 
 fn watch(file: &File, read: bool, write: bool) -> libc::pollfd {
@@ -267,5 +282,24 @@ impl Drop for Terminal {
             {}
             libc::tcflush(fd, libc::TCIFLUSH);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::was_aborted;
+
+    #[test]
+    fn only_the_escape_key_marks_an_explicit_abort() {
+        check_input(b"abc\x03").unwrap();
+        let abort = anyhow::Error::from(check_input(b"abc\x1d").unwrap_err());
+        assert_eq!(abort.to_string(), "native terminal interrupted");
+        assert!(was_aborted(&abort.context("relay failed")));
+        let eof = anyhow::Error::from(check_input(b"").unwrap_err());
+        assert!(!was_aborted(&eof));
+        assert!(!was_aborted(&anyhow::anyhow!(
+            "native terminal interrupted"
+        )));
     }
 }

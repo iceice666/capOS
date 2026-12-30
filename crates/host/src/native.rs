@@ -84,6 +84,8 @@ pub fn parameter(cmd: &mut Command, name: &str, path: &Path) -> Result<()> {
 pub struct Sandbox<'a> {
     pub cmd: Command,
     pub policy: String,
+    /// TTY only. Replace the fixed session limit with an idle limit.
+    pub idle_timeout: Option<Duration>,
     binary: &'a Path,
     _proxy: LoopbackProxy,
 }
@@ -125,6 +127,7 @@ impl<'a> Sandbox<'a> {
         Ok(Self {
             cmd,
             policy,
+            idle_timeout: None,
             binary,
             _proxy: proxy,
         })
@@ -140,6 +143,7 @@ impl<'a> Sandbox<'a> {
         let Self {
             mut cmd,
             mut policy,
+            idle_timeout,
             binary,
             _proxy,
         } = self;
@@ -157,7 +161,7 @@ impl<'a> Sandbox<'a> {
             None
         };
         cmd.arg("-p").arg(policy).arg(binary).args(argv);
-        let result = run_child(cmd, terminal.as_mut(), timeout, interrupts);
+        let result = run_child(cmd, terminal.as_mut(), timeout, idle_timeout, interrupts);
         if !matches!(result, Ok(0))
             && let Some(terminal) = &terminal
         {
@@ -165,6 +169,27 @@ impl<'a> Sandbox<'a> {
         }
         result
     }
+}
+
+#[derive(Debug)]
+struct Aborted;
+
+impl std::fmt::Display for Aborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native terminal interrupted")
+    }
+}
+
+impl std::error::Error for Aborted {}
+
+/// Only the explicit Ctrl-] escape requests that edits be discarded.
+pub(crate) fn was_aborted(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .is_some_and(|inner| inner.is::<Aborted>())
+    })
 }
 
 // The CLI has no reason to inherit a caller's open files or sockets.
@@ -185,10 +210,38 @@ pub(crate) fn isolate_descriptors() -> std::io::Result<()> {
     Ok(())
 }
 
+struct SessionTimer {
+    since: Instant,
+    timeout: Duration,
+    idle_timeout: Option<Duration>,
+}
+
+impl SessionTimer {
+    fn check(&mut self, now: Instant, activity: bool) -> Result<()> {
+        if let Some(idle) = self.idle_timeout {
+            if activity {
+                self.since = now;
+            }
+            ensure!(
+                now.duration_since(self.since) < idle,
+                "native session timed out after {} seconds of terminal inactivity",
+                idle.as_secs()
+            );
+        } else {
+            ensure!(
+                now.duration_since(self.since) < self.timeout,
+                "native session timed out"
+            );
+        }
+        Ok(())
+    }
+}
+
 fn run_child(
     mut cmd: Command,
     mut terminal: Option<&mut tty::Terminal>,
     timeout: Duration,
+    idle_timeout: Option<Duration>,
     interrupts: &Interrupts,
 ) -> Result<i32> {
     isolate_descriptors()?;
@@ -196,7 +249,12 @@ fn run_child(
     let mut child = cmd.spawn().context("cannot start macOS sandbox-exec")?;
     // Release the parent's copies of the slave descriptors before relaying.
     drop(cmd);
-    let start = Instant::now();
+    let mut timer = SessionTimer {
+        since: Instant::now(),
+        timeout,
+        idle_timeout: terminal.as_ref().and(idle_timeout),
+    };
+    let mut activity = false;
     let result = loop {
         // SAFETY: waitid writes to a local siginfo. Keep the process group
         // leader unreaped until group cleanup to prevent PID reuse.
@@ -220,13 +278,14 @@ fn run_child(
         if interrupts.interrupted() {
             break Err(anyhow!("native session interrupted"));
         }
-        if start.elapsed() >= timeout {
-            break Err(anyhow!("native session timed out"));
+        if let Err(error) = timer.check(Instant::now(), activity) {
+            break Err(error);
         }
         if let Some(terminal) = &mut terminal {
-            if let Err(err) = terminal.pump() {
-                break Err(err.into());
-            }
+            activity = match terminal.pump() {
+                Ok(activity) => activity,
+                Err(err) => break Err(err.into()),
+            };
         } else {
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -243,4 +302,27 @@ fn run_child(
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_activity_only_resets_an_idle_limit() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut timer = SessionTimer {
+            since: start,
+            timeout: Duration::from_secs(600),
+            idle_timeout: Some(Duration::from_secs(900)),
+        };
+        timer.check(at(800), true).unwrap();
+        timer.check(at(1699), false).unwrap();
+        let error = timer.check(at(1700), false).unwrap_err();
+        assert!(error.to_string().contains("terminal inactivity"));
+        timer.idle_timeout = None;
+        timer.since = start;
+        assert!(timer.check(at(600), true).is_err());
+    }
 }

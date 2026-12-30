@@ -7,6 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -27,6 +28,8 @@ mod login;
 mod settings;
 pub(crate) mod tools;
 
+pub(crate) const DEFAULT_IDLE_TIMEOUT: u64 = 3600;
+
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("mode").required(true).args(["native", "profile"])))]
 pub struct Options {
@@ -36,7 +39,7 @@ pub struct Options {
     /// Load an approved Codex profile from this project (default current directory).
     #[arg(long, value_name = "NAME", conflicts_with_all = [
         "binary", "review", "tty", "pipe", "subscription", "inherit_config", "model",
-        "timeout", "max_requests",
+        "timeout", "idle_timeout", "max_requests",
     ])]
     profile: Option<String>,
     #[arg(long, hide = true, requires = "profile", conflicts_with = "native")]
@@ -48,7 +51,7 @@ pub struct Options {
     /// With --profile, select the approved project root.
     #[arg(long)]
     project: Option<PathBuf>,
-    /// Save changes on success for later diff/apply. Otherwise discard edits.
+    /// Save edits for review, including partial edits on timeout or failure.
     #[arg(long, requires = "project")]
     review: bool,
     /// Run interactively. Ctrl-] aborts without saving a change set.
@@ -69,9 +72,12 @@ pub struct Options {
     /// Limit valid inference attempts across all tools and retries.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     max_requests: Option<u32>,
-    /// Maximum session duration in seconds.
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=600))]
-    timeout: u64,
+    /// Fixed time limit in seconds (1..=600, default 600 without --tty).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600))]
+    timeout: Option<u64>,
+    /// Seconds without terminal input or output before stopping (default 3600 with --tty).
+    #[arg(long, requires = "tty", conflicts_with = "timeout", value_parser = clap::value_parser!(u64).range(1..))]
+    idle_timeout: Option<u64>,
     /// Select the Responses model, overriding any inherited model.
     #[arg(long)]
     model: Option<String>,
@@ -149,6 +155,8 @@ struct Codex {
     tools: Option<tools::DevTools>,
     streams: Streams,
     timeout: Duration,
+    idle_timeout: Option<Duration>,
+    aborted: AtomicBool,
     interrupts: Interrupts,
 }
 
@@ -164,6 +172,7 @@ pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
         options.model = profile.model;
         options.max_requests = profile.max_requests;
         options.timeout = profile.timeout;
+        options.idle_timeout = profile.idle_timeout;
         (
             profile.binary,
             Some(approval.project.clone()),
@@ -226,7 +235,10 @@ pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
         settings: settings::render(&base_url, options.inherit_config, project.as_deref())?,
         tools,
         streams,
-        timeout: Duration::from_secs(options.timeout),
+        timeout: Duration::from_secs(options.timeout.unwrap_or(600)),
+        idle_timeout: (options.tty && options.timeout.is_none())
+            .then(|| Duration::from_secs(options.idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT))),
+        aborted: AtomicBool::new(false),
         interrupts: Interrupts::install()?,
     };
     let scratch = session.root.path().join("scratch");
@@ -287,18 +299,36 @@ pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
         );
     }
     eprintln!("capos: macOS Seatbelt isolates Codex and its tools. Codex's inner sandbox is off.");
+    if let Some(idle) = session.idle_timeout {
+        eprintln!(
+            "capos: idle timeout {} s since last terminal input or output",
+            idle.as_secs()
+        );
+    }
     let grants = vec![("inference".into(), Handler::Destination(route.clone()))];
-    let status = execute_vm(&session, &args, grants)?;
-    if status == ExitCode::SUCCESS {
+    // The sandbox has stopped. Preserve the original exit status even when
+    // recovering partial edits. An explicit Ctrl-] still discards the copy.
+    let status = execute_vm(&session, &args, grants);
+    let incomplete = !matches!(&status, Ok(code) if *code == ExitCode::SUCCESS);
+    if options.check {
+        if incomplete {
+            return status;
+        }
         ensure!(
-            !options.check || route.checked(),
+            route.checked(),
             "no valid Responses request reached the offline check"
         );
-        if let Some(review) = review {
-            review.save(approval)?;
-        }
     }
-    Ok(status)
+    if let Some(review) = review
+        && !session.aborted.load(Ordering::Relaxed)
+        && let Err(error) = review.save(approval, incomplete)
+    {
+        return match status {
+            Err(failure) => Err(failure.context(format!("could not save edits: {error:#}"))),
+            Ok(_) => Err(error.context("could not save edits")),
+        };
+    }
+    status
 }
 
 impl Executor for Codex {
@@ -307,9 +337,12 @@ impl Executor for Codex {
     }
 
     fn exec(&self, argv: &[String], grants: HandlerSet) -> Outcome<ExecResult> {
-        let exit_code = self
-            .launch(argv, grants)
-            .map_err(|e| Error::Failed(format!("{e:#}")))?;
+        let exit_code = self.launch(argv, grants).map_err(|e| {
+            // Executor errors are converted to text at this boundary.
+            self.aborted
+                .store(native::was_aborted(&e), Ordering::Relaxed);
+            Error::Failed(format!("{e:#}"))
+        })?;
         Ok(ExecResult {
             exit_code,
             stdout: String::new(),
@@ -332,6 +365,7 @@ impl Codex {
         fs::create_dir_all(&config)?;
         fs::write(config.join("config.toml"), &self.settings)?;
         let mut sandbox = Sandbox::new(root, &self.binary, destination.clone(), READ_DENIAL)?;
+        sandbox.idle_timeout = self.idle_timeout;
         sandbox.policy.push_str(POLICY);
         if let Some(tools) = &self.tools {
             tools.configure(&mut sandbox, &scratch)?;
