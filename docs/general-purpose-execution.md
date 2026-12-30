@@ -1,0 +1,120 @@
+# capOS 作為通用執行環境
+
+研究提案 · 2026-12-30 · 以本機 main 的 `0c1a2af` 為準。下文的 `exec`、`plan`、設定檔及 session 都是提案，尚未實作。
+
+> A capability-based execution environment for untrusted applications, tools, and AI agents.
+
+建議先服務一類使用者：需要在本機專案上執行第三方 CLI，又想控制程式能讀到哪些資料、能把資料送到哪裡、能留下哪些修改的開發者。第一版支援非互動 Linux CLI 和既有 capOS Wasm component。暫不承諾任意 WASI、GUI、任意 TCP 或跨平台相同行為。
+
+## 產品切入點
+
+用同一個專案示範三種工作。先讓離線 formatter 產生可挑選的修改，再讓測試讀取這些輸入且所有建置產物都留在 VM，最後讓 AI CLI 使用一個指定 API。每一步都能說明新增了什麼權力。第一步就能驗證核心價值，無須帳號、代理伺服器或 daemon。
+
+| 參考設計 | 可借用的部分 | capOS 應驗證的差異 |
+| --- | --- | --- |
+| [Docker Sandboxes](https://docs.docker.com/sandboxes/architecture/) 的本機 VM、代理與憑證替換 | 憑證留在 host，讓既有工具照常送出請求 | 同一目的地能否套用 method、path、逐次核准，並與檔案審閱共用執行紀錄 |
+| [Anthropic sandbox-runtime](https://github.com/anthropics/sandbox-runtime) 的任意指令介面、Linux bubblewrap 和 macOS sandbox-exec | 使用者先選程式和參數，平台差異留給後端 | 後端無法保證唯讀分享或審閱後回寫時，啟動前明確拒絕 |
+| [Flatpak portals](https://docs.flatpak.org/en/latest/sandbox-permissions.html#portals) 的資源選擇 | 由使用者在受信任介面授予具體資源 | 核准一次匯出不應讓下次執行取得直接寫入權 |
+
+差異要用實際操作展示。使用者能在啟動前看到權限上限，在執行中決定是否送出一個請求，結束後只採納部分修改。已送出的 HTTP 請求無法隨檔案一起撤回。
+
+## 現有實作的邊界
+
+| 觀察 | 對設計的影響 |
+| --- | --- |
+| [CLI](../crates/host/src/main.rs) 的頂層入口是 component，分派前建立 Wasmtime engine。[VM](../crates/host/src/handlers/vm.rs) 已能直接接受 argv 和 HandlerSet，拒絕巢狀 executor | 先加薄的 native 入口，延後建立 Wasmtime。保留 Wasm 委派子程式的 WIT |
+| [runtime](../crates/host/src/runtime.rs) 在 Wasm 呼叫 executor 時包上 Recorded 和 RecordedWorkspace | 直接呼叫 VmExecutor 會漏掉這層。抽出共用的紀錄包裝，在每次委派套用一次，用 parent ID 關聯，測試零遺漏和零重複 |
+| [Workspace](../crates/host/src/handlers/mod.rs) 交出開啟的目錄描述符。[init](../guest/init.sh) 以唯讀分享作為下層，另用 tmpfs 接收寫入 | VM 內讀檔不經 Workspace::read。只在 read 過濾檔案的 wrapper 無法限制整棵掛載樹。任何過濾都要在提供給 VM 的樹上實現 |
+| [Held](../crates/host/src/handlers/hold.rs) 可逐次核准 Wasm 寫入與 HTTP，VM 則每個 workspace 審閱一次 export | 核准粒度應顯示在計畫中。現有 Wasm 寫入可能立即生效，無法承諾整次執行回滾 |
+| VM 讀到有效 exit 檔後就走 export，包含非零退出。逾時會終止 helper 並提前返回。拒絕項目另存於 refused | 新入口須獨立回報程式結果、匯出結果和基礎設施錯誤。避免改變既有 Wasm 子呼叫語意 |
+| [helper](../crates/host/src/vm_helper.rs) 設 HOME=/root，rootfs 唯讀。[init](../guest/init.sh) 從 /work 啟動，輸出先落在 /ctl。host 每個輸出只讀 4 MiB 並有損轉成 UTF-8 | 先提供可寫且用後即棄的 HOME、TMPDIR 和明確 cwd。4 MiB 是讀回上限，仍需限制 host 暫存空間。管線需要原始 bytes 和明確截斷訊號 |
+
+## 先解決授權，再做自動啟動
+
+把設定分成三個角色。使用者擁有的 catalog 決定 app 身分、Linux rootfs、固定入口、允許的參數模式、最高權限、憑證來源及可信的 host runtime。專案只引用 app 和請求資源。這次呼叫可再收窄。沒有專案檔時可由使用者直接提供請求，未提出的資源預設不給，沒有額外 session 限制時保留前兩層的結果。
+
+範例假設使用者已註冊 fmt，固定執行包含 rustfmt 的 Linux image 中的 /bin/rustfmt。專案僅請求一棵子樹。
+
+```toml
+# capos.toml，提議格式
+[apps.fmt]
+cwd = "src"
+environment = ["LANG"]
+
+[apps.fmt.workspace]
+src = "review"
+```
+
+```console
+$ capos plan --app fmt -- main.rs
+native  fmt  /bin/rustfmt main.rs  ephemeral
+cwd     /work/src
+input   ./src -> /work/src  snapshot
+export  review on success  host approval required
+env     LANG
+network none
+$ capos exec --app fmt -- main.rs
+```
+
+計畫另應列出 image 身分、實際 host 路徑、資源上限與拒絕原因。隱藏敏感參數、環境值和授權標頭。每次 exec 都重新解析並執行相同檢查，plan 的文字輸出無授權效力。
+
+| 維度 | 合併規則 |
+| --- | --- |
+| 身分 | 固定 image、入口與 backend 必須匹配。專案不能指定 host 路徑、動態函式庫、Nix expression 或憑證來源。需留意目前 VmConfig::from_env 接受 CAPOS_LIBKRUN 和 CAPOS_ROOTFS，正式 profile 應由可信設定解析 |
+| 工作區 | 依使用者授予的目錄 handle 取得子目錄，拒絕越界與重疊別名。cwd 只解析到已授予的 guest 目錄。第一版採單一 workspace |
+| 寫入 | 分開表示可讀範圍、guest 可寫層、允許匯出範圍及核准義務。ro 無可寫層，scratch 用後丟棄，review 需核准。任何要求核准的層都保留，首版不開直接回寫 |
+| 網路 | 引用使用者命名的 destination。依 [Scope](../crates/host/src/handlers/net.rs) 比對完整 origin、方法交集與有路徑段邊界的較窄前綴。不同 origin 或不相交路徑無權限。憑證只附加在指定 scope，專案不能自行選取 secret |
+| 環境及資源 | 僅傳遞明列且獲准的變數，保留 PATH、HOME、代理、CA 與 loader 設定給 runtime 管理。記憶體、時間、輸出和暫存配額取最小上限 |
+
+明確要求卻無法提供的能力在啟動前報錯，列出是哪一層限制。即使 plan 通過，實際效果仍須經 handler 或由後端強制限制。原生程式可在 VM 內啟動其他程式，應假設整棵程序樹都能使用已授予的能力。
+
+**讀取與外送要一起審。** 即使 review 拒絕所有寫入，掛載的 .env、.git 或金鑰仍可能已被讀取。允許 GET 也能透過 URL 傳資料。預設只分享明選的輸入，對「可讀原始碼且可連外」特別提示。現有 Held 顯示 method、path 和 body 大小，不能據此聲稱使用者確認過內容。憑證注入能隱藏 token，仍授予代用該帳號的權力。
+
+## 執行與回寫
+
+1. 先解析純資料的請求，再由 host 取得具體 handles，產生一次性的啟動計畫。Wasm 分支沿用 runtime::run，native 分支交給 VmExecutor。兩者共用授權、紀錄與結果格式。入口建立 VM 的權力不轉交給 guest。
+2. 第一版 review 對明選的小目錄建立獨立輸入副本，記錄基準內容、類型、連結和可執行位元。複製不得跟隨指向外部的連結，不用可變檔案的 hard link。設定檔數和總量上限。一般逐檔複製無法保證整棵樹同一時間點的一致性。
+3. VM 讀取固定副本，修改進 overlay。結束後沿用 [Changes](../crates/host/src/handlers/changes.rs) 解析不可信 archive，限制總量與項目數。沒有可信完成狀態、逾時、非零退出或封包不完整時，新入口預設不套用。這需要在 VM 呼叫 export **之前** 決定，等 ExecResult 回來才判斷已太晚。
+4. 以基準產生 diff，顯示刪除、目錄替換、連結、模式變更及無法完整預覽的內容。核准後再次核對 host 目標和祖先，目錄替換也要檢查新增的後代。衝突就保留 host 內容並回報。沿用既有敏感檔案與路徑檢查。檢查後再寫入仍有競態，首版限單一寫入者，不宣稱多檔原子更新。
+5. 分別記錄 guest exit、執行中斷原因、實際採納、拒絕和衝突。無可信核准介面時拒絕需要核准的效果。CLI 對未完成匯出給出可供 CI 辨識的失敗結果，保留原始 guest 狀態。
+
+把「留住修改」和「留住 VM」拆開。先讓一次性 VM 的結果成為有期限、綁定專案和基準的 change set，即可實作 diff、apply、discard。apply 時重查現行 policy。後續再分別衡量快取、長駐程序、持久磁碟的需求。同一專案之後縮小網路權限時，舊 VM 可能仍保有連線或已讀取的資料，不能直接重用。不同信任域也不能共享可執行的建置快取。
+
+## 整合順序與驗收
+
+| 階段 | 交付與通過條件 |
+| --- | --- |
+| 1. 離線 CLI | 從 [guestRootfs](../flake.nix) 抽出接受 Linux packages 的 builder，固定 init 和必要工具。先用現有 sed 做 smoke test，再加入 rustfmt。直接 exec 與 Wasm 委派各跑一次，驗證相同的網路拒絕、匯出審閱與事件紀錄。測試拒絕、部分採納、非零退出、並行修改和逾時 |
+| 2. 開發工具 | 支援 scratch、暫存 HOME、原始位元組串流和資源限制。用無外部依賴的 Cargo 專案驗證 build.rs 只能改 guest，target 不匯出。再用本機測試 registry 驗證 npm、CA 信任、重導及拒絕未授權目的地 |
+| 3. 互動 | 先測管線和 EOF，再用 guest PTY、控制通道和 host 終端還原機制測 Ctrl-C、resize、終止及斷線。以獨立可信介面處理即時核准，避免 guest 輸出偽裝提示或 stdin 被當成同意。沒有獨立介面時僅在程式退出後審閱檔案。互動逾時需明訂，保留強制停止 |
+| 4. 透明啟動 | 在可信設定已生效後加入 activate、direnv 和 Home Manager。兩個 terminal 使用不同版本設定，舊 wrapper 在 policy 撤銷後必須被拒絕。驗證專案改名、替換、離開目錄、惡意 app 名稱和 PATH 衝突 |
+| 5. 持久化 | 分別比較冷啟動、保留快取、重用 VM 的延遲和記憶體。只有需要共享程序狀態或量測收益足夠時才加入 caposd。測試多終端隔離、閒置清理、撤權及崩潰恢復 |
+
+[Cargo 會執行 build.rs](https://doc.rust-lang.org/cargo/reference/build-scripts.html)，[npm ci 的 ignore-scripts](https://docs.npmjs.com/cli/v11/commands/npm-ci/#ignore-scripts) 可限制安裝期腳本，但明確執行 npm run 仍會跑指定腳本。可先測受限連網下載，再用全新離線 VM 執行建置。下載結果視為不可信輸入，第二階段不得繼承第一階段的憑證或連線。正式支援 AI CLI 前，分別測試登入、串流回應、重連與協定需求。現有 HTTP handler 會移除 Upgrade 標頭，不能假設 WebSocket 已可用。
+
+### direnv
+
+[direnv 2.38.1 發行紀錄](https://direnv.net/CHANGELOG.html) 列出 require_allowed，且 [stdlib 實作](https://github.com/direnv/direnv/blob/master/stdlib.sh) 已呼叫 watch_file。整合時做函式存在性檢查，缺少就拒絕自動啟用。把 use_capos 放在使用者管理的 lib，先 require_allowed，再以可信絕對路徑呼叫 capos activate，stdout 只輸出供 [PATH_add](https://direnv.net/man/direnv-stdlib.1.html) 使用的路徑。
+
+profile 綁定專案實體目錄身分、核准的設定內容、使用者 policy 版本、image 與入口。核准和啟動使用同一份已讀取的設定內容。wrapper 存在使用者私有、排除於 workspace 和匯出範圍的目錄，只接受使用者允許的指令名稱，參數逐項轉送。舊 shell 仍可能持有 PATH，因此每次 exec 都重驗。direnv 的核准與 capOS 的授權分開。對不信任的 repo，從可信 shell 明確指定專案，不載入其 .envrc 或 flake hook。
+
+### Apple Silicon 實測與第一階段整合
+
+在 macOS 26.7.2 arm64 上，[獨立探測程式](../probes/macos/README.md) 已透過 Hypervisor.framework 和 libkrun 1.19.8 啟動兩次 Linux arm64 Guest。兩次都使用臨時簽署的 helper、1 vCPU 和 512 MiB 記憶體。Guest 由本機交叉編譯，毋須先建置 Nix rootfs。
+
+| 實測項目 | 結果 |
+| --- | --- |
+| VirtIO-FS | 無法在根目錄建立檔案。可讀取唯讀分享的檔案，開啟寫入與新增檔案均失敗。獨立的控制目錄可寫 |
+| OverlayFS | 修改後的內容出現在 tmpfs 上層，host 原檔保持不變 |
+| vsock | 停用隱含裝置時，連接埠 1024 和 1025 都無法連線。明確映射 1024 後可與本機 Unix socket 雙向通訊，1025 仍無法連線 |
+| 目錄描述符 | 透過 `/proc/self/fd` 和 `/dev/fd` 都無法解析已開啟目錄下的檔案，現有 Linux helper 的分享方式無法直接沿用 |
+
+建議第一階段同步開發 Darwin 後端。從已授權的目錄 handle 建立私有副本供 VM 唯讀掛載，避免依原路徑重新開啟。以 Linux builder 建置 `aarch64-linux` closure，再用具備 `com.apple.security.hypervisor` entitlement 的 Rust helper 跑 [guest/init.sh](../guest/init.sh)，驗證 tar 匯出、審閱回寫、HTTP 代理和憑證注入。
+
+探測期間出現時間同步 socket 綁定錯誤及延後移除代理的警告，兩次測試仍完成。測試只涵蓋兩個 vsock 連接埠，尚未驗證完整網路隔離。正式 VM 後端仍只支援 Linux。
+
+### 如何判斷值得繼續
+
+在具備 KVM、CAPOS_LIBKRUN、CAPOS_ROOTFS 的 Linux 機器上執行 [VM 測試](../crates/host/tests/vm.rs)，收集實際開機證據。將跳過和通過分開。以空命令、小專案 formatter、大量小檔案建置各跑至少 30 次，分開記錄準備輸入、開機、程式執行、匯出與產生 diff 的 p50、p95，另記錄峰值記憶體和暫存用量。排除人工審閱等待。若主要成本是複製或匯出，先縮小輸入和產物範圍。若開機主導，再評估 VM 重用。
+
+本研究涵蓋程式碼、上游文件與 Apple Silicon 開機實測。尚無實測效能數字、第三方 CLI 相容性結論或跨平台隔離保證。
