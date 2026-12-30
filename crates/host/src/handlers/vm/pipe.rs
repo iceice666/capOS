@@ -6,7 +6,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
 use super::terminal::Terminal;
-use crate::vm_helper::PIPE_PORTS;
+use crate::vm_helper::{BOOT_INPUT_PORT, PIPE_PORTS};
 
 enum Port {
     Waiting(UnixListener),
@@ -65,6 +65,40 @@ fn ready(fd: i32, events: i16) -> io::Result<bool> {
         -1 => Err(io::Error::last_os_error()),
         0 => Ok(false),
         _ => Ok(true),
+    }
+}
+
+/// Deliver private startup data without putting it in argv, a control file,
+/// the helper environment, or a staged host directory. Accept exactly once.
+pub(super) struct BootInput<'a> {
+    port: Port,
+    remaining: &'a [u8],
+}
+
+impl<'a> BootInput<'a> {
+    pub fn bind(root: &Path, remaining: &'a [u8]) -> io::Result<Self> {
+        let listener = UnixListener::bind(root.join(BOOT_INPUT_PORT.to_string()))?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            port: Port::Waiting(listener),
+            remaining,
+        })
+    }
+
+    pub fn pump(&mut self) -> io::Result<()> {
+        let Some(socket) = self.port.connect()? else {
+            return Ok(());
+        };
+        match socket.write(self.remaining) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => self.remaining = &self.remaining[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        if self.remaining.is_empty() {
+            self.port = Port::Closed;
+        }
+        Ok(())
     }
 }
 

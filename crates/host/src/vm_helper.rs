@@ -4,8 +4,8 @@
 //! guest's exit code, so the host runs this in a child process of its own
 //! (`capos vm-helper`). Everything the VM can reach is listed here: a
 //! read-only root, the control directory, one virtiofs device per granted
-//! workspace and, only when asked, vsock ports for either local pipes
-//! or the host proxy. There is no network device.
+//! workspace and, only when asked, vsock ports for local pipes
+//! and the host proxy or a single startup input. There is no network device.
 
 use std::ffi::{CString, c_char};
 use std::os::unix::ffi::OsStrExt;
@@ -21,6 +21,8 @@ const ROOT_TAG: &str = "/dev/root";
 pub const CONTROL_TAG: &str = "capos-ctl";
 /// stdin, stdout, stderr (window size for a PTY) and exit status.
 pub const PIPE_PORTS: [u32; 4] = [1025, 1026, 1027, 1028];
+/// One read-only, single-use bootstrap input, only when explicitly provided.
+pub const BOOT_INPUT_PORT: u32 = 1029;
 /// The vsock port `guest/init.sh` forwards the proxy port to.
 const PROXY_VSOCK_PORT: u32 = 1024;
 
@@ -169,7 +171,9 @@ pub fn enter(
         // impersonation, which would give the guest the host's network.
         check("disable_implicit_vsock", disable_implicit_vsock(ctx))?;
         let pipe = control.join("pipe").is_file();
-        if pipe || proxy_socket.is_some() {
+        let input = control.with_file_name(BOOT_INPUT_PORT.to_string());
+        let has_input = input.try_exists()?;
+        if pipe || proxy_socket.is_some() || has_input {
             // No impersonation. Map only the explicitly selected local sockets.
             let add_vsock: Symbol<unsafe extern "C" fn(u32, u32) -> i32> =
                 library.get(b"krun_add_vsock\0")?;
@@ -188,7 +192,11 @@ pub fn enter(
                 for port in PIPE_PORTS {
                     connect(port, &control.with_file_name(port.to_string()))?;
                 }
-            } else if let Some(socket) = proxy_socket {
+            }
+            if has_input {
+                connect(BOOT_INPUT_PORT, &input)?;
+            }
+            if let Some(socket) = proxy_socket {
                 connect(PROXY_VSOCK_PORT, socket)?;
             }
         }

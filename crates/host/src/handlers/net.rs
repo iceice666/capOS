@@ -6,6 +6,9 @@ use std::time::Duration;
 
 use super::{Body, Destination, Error, Outcome, Response};
 
+mod claude;
+pub use claude::ClaudeInference;
+
 /// A connection that moves no byte for this long is given up.
 const STALLED: Duration = Duration::from_secs(120);
 

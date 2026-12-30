@@ -379,6 +379,59 @@ fn the_vm_reaches_the_network_only_through_its_destinations() {
 }
 
 #[test]
+fn granting_https_does_not_open_direct_sockets_or_other_vsock_ports() {
+    let Some(executor) = executor() else { return };
+    let upstream = Upstream::https();
+    // A transparent host socket implementation could reach these listeners
+    // even if the guest still showed only loopback and dummy interfaces.
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let pipe_ports = capos::vm_helper::PIPE_PORTS
+        .map(|port| format!("VSOCK-CONNECT:2:{port}"))
+        .join(" ");
+    let script = format!(
+        r#"set -eu
+           curl -fsS --max-time 10 -d prompt {origin}/v1/messages
+           echo
+           unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+           # Attempt raw TCP and UDP connects without sending any DNS packets.
+           for addr in TCP4:{tcp} UDP4:192.0.2.1:53 UDP6:[2001:db8::1]:53 {pipe_ports} VSOCK-CONNECT:2:1029; do
+               if timeout 3 socat -u /dev/null "$addr"; then
+                   echo "unexpected connection to $addr"
+               fi &
+           done
+           wait
+           # A UDP send may succeed inside the guest. Check delivery on the host.
+           printf probe | socat -u - UDP4-DATAGRAM:{udp}
+           # A raw client that skips the loopback forwarder still hits policy.
+           printf 'CONNECT telemetry.invalid:443 HTTP/1.1\r\nHost: telemetry.invalid:443\r\n\r\n' |
+               socat -t 3 - VSOCK-CONNECT:2:1024 | head -n1 | cut -d' ' -f2"#,
+        origin = upstream.origin,
+        tcp = tcp.local_addr().unwrap(),
+        udp = udp.local_addr().unwrap(),
+    );
+    let grants = destinations(&[("api", upstream.destination("/v1/messages", &["POST"]))]);
+    let result = shell(&executor, &script, grants).unwrap();
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    assert_eq!(
+        result.stdout, "POST /v1/messages prompt\n403\n",
+        "stderr: {}",
+        result.stderr
+    );
+    assert_eq!(upstream.seen(), ["POST /v1/messages"]);
+    tcp.set_nonblocking(true).unwrap();
+    udp.set_nonblocking(true).unwrap();
+    assert_eq!(
+        tcp.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        udp.recv(&mut [0; 8]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn a_held_destination_given_to_a_vm_is_asked_about_each_request() {
     let Some(executor) = executor() else { return };
     let upstream = Upstream::https();
@@ -1498,4 +1551,185 @@ mod tty {
         assert_eq!(unsafe { libc::kill(s.child.id() as _, libc::SIGTERM) }, 0);
         s.finish(2);
     }
+}
+
+#[test]
+fn claude_check_enforces_messages_only_with_captured_and_streamed_io() {
+    let Some(_) = executor() else { return };
+    let (tmp, project) = tree();
+    use std::os::unix::fs::PermissionsExt;
+    let config = tmp.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = tmp.path().join("linux-cli");
+    std::fs::write(&binary, r##"#!/bin/sh
+set -eu
+test "$ANTHROPIC_API_KEY" = capos-placeholder
+test "$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" = 1
+test "$CLAUDE_CODE_ATTRIBUTION_HEADER" = 0
+test "$1" = --bare
+test "$3" = --print
+test "$4" = 'a $(exit 5) "prompt"'
+test ! -e /work/cli/outside.txt
+test ! -e /work/cli/inside
+test "$PWD" = /work/project
+echo scratch > notes.txt
+url=https://api.anthropic.com
+body='{"model":"claude","max_tokens":20,"messages":[{"role":"user","content":"hello"}],"stream":true}'
+post() {
+    curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -d "$body" "$1"
+}
+for route in /api/event_logging/batch /v1/messages/count_tokens /v1/messages/ /v1/messages?extra=true; do
+    test "$(post "$url$route")" = 403
+done
+test "$(post http://api.anthropic.com/v1/messages)" = 403
+test "$(curl -s -o /dev/null -w '%{http_connect}' --max-time 5 https://telemetry.invalid/ || :)" = 403
+test "$(curl -s -o /dev/null -w '%{http_connect}' --max-time 5 https://api.anthropic.com:8443/ || :)" = 403
+curl -fsS --max-time 5 "$url/v1/messages?beta=true" -H 'content-type: application/json' \
+    -d "$body" | grep 'capos-inference-ok'
+test "$(post "$url/v1/messages")" = 403
+"##).unwrap();
+    for streaming in [false, true] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_capos"));
+        cmd.env("ANTHROPIC_API_KEY", "host-only-test-key")
+            .env_remove("CAPOS_CLAUDE_ROOTFS")
+            .arg("--config-dir")
+            .arg(&config)
+            .args([
+                "claude",
+                "--timeout",
+                "30",
+                "--max-requests",
+                "1",
+                "--check",
+                "--binary",
+            ])
+            .arg(&binary);
+        if streaming {
+            cmd.args(["--pipe", "--project"]);
+        } else {
+            cmd.arg("--review");
+        }
+        let output = cmd
+            .arg(&project)
+            .args(["--", r#"a $(exit 5) "prompt""#])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("capos-inference-ok"));
+        assert!(!stderr.contains("host-only-test-key") && !stderr.contains("prompt"));
+        assert!(
+            stderr.contains("inference request limit reached"),
+            "{stderr}"
+        );
+        assert_eq!(stderr.contains("saved change set"), !streaming);
+        assert_eq!(
+            std::fs::read_to_string(project.join("notes.txt")).unwrap(),
+            "hello\n"
+        );
+    }
+}
+
+#[test]
+fn claude_rejects_extra_grants_or_missing_credentials_before_boot() {
+    for args in [
+        &["--check", "--destination", "extra=GET@https://example.org"][..],
+        &["--check", "--pipe", "--review", "."],
+        &["--max-requests", "0"],
+        &["--check", "--project", ".", "--review", "."],
+        &["--", "hello"],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_capos"))
+            .env_remove("ANTHROPIC_API_KEY")
+            .arg("claude")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected = match args[0] {
+            "--" => "ANTHROPIC_API_KEY",
+            "--max-requests" => "invalid value",
+            _ => "Usage:",
+        };
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
+fn subscription_shares_only_a_disposable_login_and_never_falls_back_to_a_key() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let Some(_) = executor() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let login = tmp.path().join("login");
+    fs::create_dir(&login).unwrap();
+    let file = login.join(".credentials.json");
+    let before = r#"{"claudeAiOauth":{"accessToken":"fixture-access","refreshToken":"private-refresh","scopes":["user:profile","user:inference"]}}"#;
+    fs::write(&file, before).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(login.join("settings.json"), "private-settings").unwrap();
+    let binary = tmp.path().join("cli");
+    // Only inspect local files. No HTTP client or external service is involved.
+    fs::write(
+        &binary,
+        r##"#!/bin/sh
+set -eu
+test -z "${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}"
+test "$1" = --safe-mode
+test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude"
+test ! -e "$CLAUDE_CONFIG_DIR/settings.json"
+test ! -e /work/cli/login
+test ! -e /work/project
+test "$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" = 1
+test "$CLAUDE_CODE_GATEWAY_HINT_HEADERS" = 1
+if grep -Eq 'fixture-access|private-refresh|fixture-setup' /ctl/run.sh; then exit 30; fi
+if test -f "$CLAUDE_CONFIG_DIR/.credentials.json"; then
+    cd "$CLAUDE_CONFIG_DIR"
+    test -z "${CLAUDE_CODE_OAUTH_TOKEN:-}"
+    test "$(stat -c %a .credentials.json)" = 600
+    grep -q fixture-access .credentials.json
+    if grep -Eq 'private-refresh|user:profile' .credentials.json; then exit 31; fi
+    echo changed > .credentials.json
+    echo config
+else
+    test "$CLAUDE_CODE_OAUTH_TOKEN" = fixture-setup
+    echo setup
+fi
+test -z "$(timeout 2 socat -u VSOCK-CONNECT:2:1029 STDOUT 2>/dev/null || :)"
+"##,
+    )
+    .unwrap();
+    let run = |setup_token: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_capos"));
+        cmd.args(["claude", "--subscription", "--timeout", "15", "--binary"])
+            .arg(&binary)
+            .env_remove("CAPOS_CLAUDE_ROOTFS")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env("CLAUDE_CONFIG_DIR", &login)
+            .env("ANTHROPIC_API_KEY", "fixture-key");
+        if setup_token {
+            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", "fixture-setup")
+                .arg("--pipe");
+        }
+        cmd.args(["--", "hello"]).output().unwrap()
+    };
+    for setup in [false, true] {
+        let output = run(setup);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            if setup { "setup\n" } else { "config\n" }
+        );
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(!log.contains("fixture-") && !log.contains("private-refresh"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    }
+    fs::write(file, "{}").unwrap();
+    let output = run(false);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid Claude login"));
 }

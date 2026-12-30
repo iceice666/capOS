@@ -40,6 +40,14 @@ write_helper "$tmp/macos-helper" "$libs" "$target/capos-vm-helper"
     printf 'export CAPOS_VM_HELPER=%q\n' "$target/macos-helper"
     printf 'export CAPOS_LIBKRUN=%q\n' "$krun/libkrun.1.dylib"
     printf 'export CAPOS_ROOTFS=%q\n' "$target/guest-rootfs"
+    cat <<'EOF'
+if [[ -z ${CAPOS_CLAUDE_ROOTFS:-} && -f "${CAPOS_ROOTFS}-claude/capos-init" ]]; then
+    export CAPOS_CLAUDE_ROOTFS="${CAPOS_ROOTFS}-claude"
+fi
+if [[ -z ${CAPOS_CLAUDE_BIN:-} && -f "${CAPOS_ROOTFS%/*}/claude-code/claude" ]]; then
+    export CAPOS_CLAUDE_BIN="${CAPOS_ROOTFS%/*}/claude-code/claude"
+fi
+EOF
     echo 'exec "$@"'
 } > "$tmp/with-vm"
 {

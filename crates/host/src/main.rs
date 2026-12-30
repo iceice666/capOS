@@ -19,6 +19,8 @@ use capos::runtime;
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod changeset;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+mod claude;
 mod npm;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod profile;
@@ -96,6 +98,9 @@ enum Command {
     },
     /// Fetch locked dependencies from one HTTPS registry, then build in a fresh offline VM.
     NpmBuild(npm::Options),
+    /// Run Claude Code in a fresh VM with only Anthropic Messages inference.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    Claude(claude::Options),
     /// Preview a saved change set against its original workspace.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Diff { id: String },
@@ -316,6 +321,8 @@ fn real_main() -> Result<ExitCode> {
         | Command::Activate { .. }
         | Command::Revoke { .. } => bail!("profiles require Linux or Apple Silicon"),
         Command::NpmBuild(options) => npm::build(options),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Claude(options) => claude::run(cli.config_dir, options),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Diff { id } => changeset::run(cli.config_dir, id, changeset::Action::Diff),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -692,9 +699,21 @@ fn vm_executor(
     limits: Option<Limits>,
     streams: Streams,
 ) -> Result<Arc<dyn capos::handlers::Executor>> {
+    Ok(Arc::new(vm_executor_with_rootfs(limits, streams, None)?))
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+fn vm_executor_with_rootfs(
+    limits: Option<Limits>,
+    streams: Streams,
+    rootfs: Option<PathBuf>,
+) -> Result<capos::handlers::vm::VmExecutor> {
     use capos::handlers::vm::{VmConfig, VmExecutor};
     let helper = std::env::current_exe().context("cannot find this program's own path")?;
     let mut config = VmConfig::from_env(helper).map_err(|e| anyhow!("--vm: {e}"))?;
+    if let Some(rootfs) = rootfs {
+        config.rootfs = rootfs;
+    }
     if let Some(limits) = limits {
         config.cpus = limits.cpus.unwrap_or(config.cpus);
         config.ram_mib = limits.ram_mib.unwrap_or(config.ram_mib);
@@ -713,9 +732,9 @@ fn vm_executor(
             }
             vm = vm.with_stdio();
         }
-        return Ok(Arc::new(vm));
+        return Ok(vm);
     }
-    Ok(Arc::new(VmExecutor::new(config)))
+    Ok(VmExecutor::new(config))
 }
 
 #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]

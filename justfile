@@ -75,6 +75,22 @@ macos-npm: macos
 macos-profile: macos
     target/with-vm bash probes/check-profile.sh
 
+# Supply CAPOS_CLAUDE_BIN or explicitly stage the Linux CLI with
+# python3 probes/prepare-claude.py. The check serves a local Messages reply.
+[macos]
+macos-claude: macos
+    nix build .#guest-rootfs-claude --out-link target/guest-rootfs-claude
+    target/with-vm target/debug/capos claude --check -- 'Reply with OK'
+    target/with-vm target/debug/capos claude --check --subscription --max-requests 1
+
+[linux]
+linux-claude:
+    cargo build -p capos
+    nix build .#guest-rootfs-claude --out-link target/guest-rootfs-claude
+    export CAPOS_CLAUDE_ROOTFS="$PWD/target/guest-rootfs-claude" CAPOS_CLAUDE_BIN="${CAPOS_CLAUDE_BIN:-$PWD/target/claude-code/claude}" && \
+        target/debug/capos claude --check -- 'Reply with OK' && \
+        target/debug/capos claude --check --subscription --max-requests 1
+
 # Compare fresh VMs, a restored Cargo target and five builds in one boot.
 [macos]
 macos-bench runs="30": macos

@@ -2,6 +2,8 @@
 
 研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的即時與延後審閱回寫、離線 Cargo 建置和兩階段 npm 建置。離線 app 授權與啟用已可使用，持久 session 仍是提案。
 
+若要在隔離環境使用 Claude Code，請參考[只開放 Messages 推論](claude-code.md)。可先用 `target/capos claude --check` 進行離線驗證。
+
 ## 離線執行
 
 在 Apple Silicon 執行 `nix develop -c just macos` 後，可從 repo 根目錄執行以下指令。Linux 在 Nix 開發環境中用 `cargo run -p capos --` 取代 `target/capos`，需要 KVM。
@@ -37,7 +39,7 @@ target/capos exec -t --scratch src=./sample --timeout 300 -- bash -i
 | Ctrl-D | 交給 guest PTY，在 Bash 空白命令列通常會退出 |
 | Ctrl-] | 由 host 攔截，停止本次 VM，CLI 回傳 2 |
 
-主機在互動期間使用 raw mode，正常退出、逾時或收到 SIGTERM 後還原終端設定。SIGKILL 等無法攔截的情況不保證還原。終端所顯示的文字和控制序列來自 guest，請勿將其中的提示當成 capOS 授權請求。互動模式不開放網路，不能搭配 `--pipe` 或 `--review`。如需分開 stdout 和 stderr，請使用下方的管線模式。
+主機在互動期間使用 raw mode，正常退出、逾時或收到 SIGTERM 後還原終端設定。SIGKILL 等無法攔截的情況不保證還原。終端所顯示的文字和控制序列來自 guest，請勿將其中的提示當成 capOS 授權請求。`exec --tty` 不開放網路，不能搭配 `--pipe` 或 `--review`。如需分開 stdout 和 stderr，請使用下方的管線模式。
 
 ### 非互動管線
 

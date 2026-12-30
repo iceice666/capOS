@@ -100,6 +100,7 @@ pub struct VmExecutor {
     require_success: bool,
     console: Console,
     control_mib: Option<u32>,
+    boot_input: Option<Vec<u8>>,
 }
 
 impl VmExecutor {
@@ -109,12 +110,20 @@ impl VmExecutor {
             require_success: false,
             console: Console::Capture,
             control_mib: None,
+            boot_input: None,
         }
     }
 
     /// Limit host control files, independent of workspace staging.
     pub fn with_control_limit(mut self, mib: u32) -> Self {
         self.control_mib = Some(mib);
+        self
+    }
+
+    /// Offer the guest a single startup input over a private vsock port.
+    /// The guest can read this value, including any code it runs afterwards.
+    pub fn with_boot_input(mut self, bytes: Vec<u8>) -> Self {
+        self.boot_input = Some(bytes);
         self
     }
 
@@ -232,13 +241,20 @@ impl Executor for VmExecutor {
             Some(proxy)
         };
 
+        let mut input = self
+            .boot_input
+            .as_deref()
+            .map(|data| pipe::BootInput::bind(scratch.path(), data))
+            .transpose()
+            .map_err(|e| failed("boot input", &e))?;
         let mut pipes = if !matches!(self.console, Console::Capture) {
-            if proxy.is_some()
-                || mounts
-                    .iter()
-                    .any(|(_, _, mount)| mount.mode == MountMode::Export)
+            // The proxy uses its own port and a read-only CA. Exports need
+            // writable control files, which streaming guests never have.
+            if mounts
+                .iter()
+                .any(|(_, _, mount)| mount.mode == MountMode::Export)
             {
-                return Err(Error::Denied("streaming cannot proxy or export".into()));
+                return Err(Error::Denied("streaming cannot export".into()));
             }
             Some(
                 pipe::Pipes::bind(scratch.path(), matches!(self.console, Console::Terminal))
@@ -337,6 +353,9 @@ impl Executor for VmExecutor {
                 if now >= next_check {
                     check_usage()?;
                     next_check = now + Duration::from_millis(20);
+                }
+                if let Some(input) = &mut input {
+                    input.pump().map_err(|e| failed("boot input", &e))?;
                 }
                 if let Some(pipes) = &mut pipes {
                     if !pipes.pump().map_err(|e| failed("pipe", &e))? {

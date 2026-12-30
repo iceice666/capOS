@@ -37,7 +37,11 @@
       # The root file system of the microVM that `exec` runs commands in. It
       # holds only the closure of the tools below, not the host's Nix store.
       mkGuestRootfs =
-        pkgs: extraPackages:
+        pkgs:
+        {
+          extraPackages ? (_: [ ]),
+          nativeLoader ? false,
+        }:
         let
           # Assemble the tree with native build tools. On Apple Silicon the
           # guest binaries come from the aarch64-linux binary cache.
@@ -58,11 +62,19 @@
               guest.curl
               # Carries the guest's proxy connections over vsock.
               guest.socat
-            ] ++ extraPackages guest ++ [ guest.busybox ];
+            ]
+            ++ extraPackages guest
+            ++ [ guest.busybox ];
             pathsToLink = [ "/bin" ];
             ignoreCollisions = true;
           };
-          closure = pkgs.closureInfo { rootPaths = [ env guest.util-linuxMinimal.bin ]; };
+          closure = pkgs.closureInfo {
+            rootPaths = [
+              env
+              guest.util-linuxMinimal.bin
+            ];
+          };
+          loaderDir = if guest.stdenv.hostPlatform.isx86_64 then "lib64" else "lib";
         in
         pkgs.runCommand "capos-guest-rootfs" { } ''
           mkdir -p $out/{dev,proc,sys,tmp,work,ctl,layers,etc,root,run,usr,nix/store}
@@ -73,8 +85,11 @@
           echo 'root:x:0:' > $out/etc/group
           install -m 0555 ${./guest/init.sh} $out/capos-init
           ln -s ${guest.util-linuxMinimal.bin}/bin/script $out/capos-pty
+          ${pkgs.lib.optionalString nativeLoader ''
+            ln -s ${guest.glibc}/lib $out/${loaderDir}
+          ''}
         '';
-      guestRootfs = pkgs: mkGuestRootfs pkgs (_: [ ]);
+      guestRootfs = pkgs: mkGuestRootfs pkgs { };
     in
     {
       packages = forEachSystem (
@@ -83,14 +98,23 @@
           (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.system == "aarch64-darwin")
           {
             guest-rootfs = guestRootfs pkgs;
-            guest-rootfs-npm = mkGuestRootfs pkgs (guest: [ guest.nodejs-slim guest.nodejs-slim.npm ]);
-            guest-rootfs-cargo = mkGuestRootfs pkgs (guest: [
-              guest.cargo
-              guest.rustc
-              guest.stdenv.cc
-              guest.stdenv.cc.bintools
-            ]);
-            guest-rootfs-rustfmt = mkGuestRootfs pkgs (guest: [ guest.rustfmt ]);
+            # Mount the native Linux CLI at runtime so it stays out of the store.
+            guest-rootfs-claude = mkGuestRootfs pkgs { nativeLoader = true; };
+            guest-rootfs-npm = mkGuestRootfs pkgs {
+              extraPackages = guest: [
+                guest.nodejs-slim
+                guest.nodejs-slim.npm
+              ];
+            };
+            guest-rootfs-cargo = mkGuestRootfs pkgs {
+              extraPackages = guest: [
+                guest.cargo
+                guest.rustc
+                guest.stdenv.cc
+                guest.stdenv.cc.bintools
+              ];
+            };
+            guest-rootfs-rustfmt = mkGuestRootfs pkgs { extraPackages = guest: [ guest.rustfmt ]; };
           }
       );
 
