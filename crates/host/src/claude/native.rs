@@ -46,10 +46,16 @@ pub(super) fn run(
 ) -> Result<ExitCode> {
     native::validate(&options.streams)?;
     let interrupts = Interrupts::install()?;
-    let mut project_copy = WorkspaceCopy {
-        exclude: options.exclude.into_iter().map(Into::into).collect(),
-        exclude_gitignore: options.exclude_gitignore,
-        ..WorkspaceCopy::default()
+    let profiled = options.profile.is_some();
+    let mut project_copy = if profiled {
+        // The credential filter includes .claude and .codex at every depth.
+        WorkspaceCopy::codex()
+    } else {
+        WorkspaceCopy {
+            exclude: options.exclude.into_iter().map(Into::into).collect(),
+            exclude_gitignore: options.exclude_gitignore,
+            ..WorkspaceCopy::default()
+        }
     };
     if let Some(mib) = options.project_mib {
         project_copy.max_bytes = u64::from(mib) * 1024 * 1024;
@@ -69,6 +75,22 @@ pub(super) fn run(
     let mut grants = vec![("inference".into(), Handler::Destination(route))];
     if let Some(path) = options.project {
         let path = path.canonicalize().context("cannot open Claude project")?;
+        if profiled {
+            WorkspaceCopy::check_codex_root(&path)?;
+            let home = fs::canonicalize(env::var_os("HOME").context("missing HOME")?)
+                .context("cannot resolve HOME")?;
+            ensure!(
+                !home.starts_with(&path),
+                "select a project below HOME instead of the entire home directory"
+            );
+            if let Some(dir) = env::var_os("CLAUDE_CONFIG_DIR") {
+                let dir = fs::canonicalize(dir).context("cannot resolve CLAUDE_CONFIG_DIR")?;
+                ensure!(
+                    !dir.starts_with(&path) && !path.starts_with(dir),
+                    "Claude configuration and project must be separate"
+                );
+            }
+        }
         ensure!(
             !native.root.path().starts_with(&path),
             "the project contains the private staging directory"
@@ -203,11 +225,49 @@ impl Native<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn profile_accepts_only_an_approved_invocation_and_optional_prompt() {
+        let parse = |args: &[&str]| {
+            crate::Cli::try_parse_from(["capos", "claude"].into_iter().chain(args.iter().copied()))
+        };
+        assert!(parse(&["--activation", "token", "--check"]).is_err());
+        assert!(parse(&["--profile", "review", "--activation", "token", "--"]).is_ok());
+        for flag in [
+            "--native",
+            "--binary=/bin/sh",
+            "--review=.",
+            "--subscription",
+            "--max-requests=1",
+            "--timeout=600",
+            "--control-mib=512",
+            "--pipe",
+            "--tty",
+        ] {
+            assert!(
+                parse(&["--profile", "review", "--check", flag]).is_err(),
+                "accepted profile override {flag}"
+            );
+        }
+        for args in [
+            &["--dangerously-skip-permissions"][..],
+            &["-p"],
+            &["one", "two"],
+        ] {
+            let mut argv = vec!["--profile", "review", "--check", "--"];
+            argv.extend_from_slice(args);
+            let crate::Command::Claude(options) = parse(&argv).unwrap().command else {
+                unreachable!()
+            };
+            let error = options.resolve_profile(None).err().unwrap();
+            assert!(error.to_string().contains("only one prompt"), "{error}");
+        }
+    }
 
     #[test]
     #[ignore = "interactive, uses the installed Claude Code and the current macOS Keychain login"]
     fn keychain_tui_reaches_local_messages_only() {
-        use clap::Parser;
         let project = tempfile::tempdir().unwrap();
         fs::write(project.path().join("README"), "Offline TUI check").unwrap();
         let cli = crate::Cli::parse_from([
@@ -236,7 +296,6 @@ mod tests {
     #[test]
     #[ignore = "uses the installed Claude Code and the current macOS Keychain login"]
     fn keychain_login_reaches_local_messages_only() {
-        use clap::Parser;
         let cli = crate::Cli::parse_from(["capos", "claude", "--native", "--timeout", "30"]);
         let crate::Command::Claude(options) = cli.command else {
             unreachable!()

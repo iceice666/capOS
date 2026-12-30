@@ -1,8 +1,44 @@
 //! Drive a complete offline Code Mode turn through the installed native CLI.
 use super::*;
 use capos::handlers::{Body, Destination, Response};
+use clap::Parser;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[test]
+fn profiles_accept_only_a_project_offline_check_and_one_literal_prompt() {
+    let parse = |args: &[&str]| {
+        crate::Cli::try_parse_from(["capos", "codex"].into_iter().chain(args.iter().copied()))
+    };
+    assert!(parse(&["--check"]).is_err());
+    assert!(parse(&["--native", "--check"]).is_ok());
+    assert!(parse(&["--native", "--activation", "token", "--check"]).is_err());
+    assert!(parse(&["--profile", "review", "--activation", "token", "--"]).is_ok());
+    for flag in [
+        "--native",
+        "--binary=/tmp/codex",
+        "--review",
+        "-t",
+        "--pipe",
+        "--subscription",
+        "--inherit-config",
+        "--model=test",
+        "--timeout=10",
+        "--max-requests=2",
+    ] {
+        assert!(
+            parse(&["--profile", "review", "--project", ".", flag]).is_err(),
+            "accepted profile override {flag}"
+        );
+    }
+    assert!(parse(&["--profile", "review", "--", "one", "two"]).is_err());
+    let cli = parse(&["--profile", "review", "--check", "--", "--subscription"]).unwrap();
+    let crate::Command::Codex(options) = cli.command else {
+        unreachable!()
+    };
+    assert_eq!(options.prompt.as_deref(), Some("--subscription"));
+    assert!(!options.subscription);
+}
 
 struct ShellCheck {
     route: CodexInference,

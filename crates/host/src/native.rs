@@ -35,7 +35,8 @@ pub fn executable(name: &str, path: Option<PathBuf>) -> Result<PathBuf> {
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(name))
             .find(|p| {
-                p.is_file()
+                !crate::profile::is_wrapper(p)
+                    && p.is_file()
                     && p.metadata()
                         .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
             })
@@ -47,6 +48,10 @@ pub fn executable(name: &str, path: Option<PathBuf>) -> Result<PathBuf> {
         .canonicalize()
         .context("cannot resolve native CLI binary")?;
     ensure!(path.is_file(), "expected a regular CLI file");
+    ensure!(
+        !crate::profile::is_wrapper(&path),
+        "expected a native CLI, found a capOS wrapper"
+    );
     Ok(path)
 }
 

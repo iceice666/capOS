@@ -1,4 +1,4 @@
-//! Offline project profiles. Only the private catalog supplies host paths.
+//! Approved project profiles. Only the private catalog supplies host paths.
 //! Activation installs no authority in PATH: every invocation resolves again.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -20,14 +20,25 @@ use sha2::{Digest, Sha256};
 
 use super::{Limits, execute_vm};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod agents;
 mod cache;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use agents::{ClaudeProfile, CodexProfile};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
-    helper: PathBuf,
-    libkrun: PathBuf,
+    helper: Option<PathBuf>,
+    libkrun: Option<PathBuf>,
+    #[serde(default)]
     apps: BTreeMap<String, Tool>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(default)]
+    codex: BTreeMap<String, CodexProfile>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(default)]
+    claude: BTreeMap<String, ClaudeProfile>,
 }
 
 #[derive(Deserialize)]
@@ -66,7 +77,12 @@ enum Mode {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Project {
+    #[serde(default)]
     apps: BTreeMap<String, Request>,
+    #[serde(default)]
+    codex: Vec<String>,
+    #[serde(default)]
+    claude: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -92,11 +108,27 @@ pub struct Profile {
     config: PathBuf,
     root: PathBuf,
     cli: PathBuf,
-    helper: PathBuf,
-    libkrun: PathBuf,
+    runtime: Option<(PathBuf, PathBuf)>,
     apps: BTreeMap<String, App>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    codex: BTreeMap<String, CodexProfile>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    claude: BTreeMap<String, ClaudeProfile>,
     fingerprint: String,
 }
+
+// Native wrappers take one literal prompt or an offline check. Keep every
+// other switch out of the client and never send CLI options as a paid prompt.
+const NATIVE_ARGS: &str = r#"if [ "$#" -gt 1 ]; then
+    echo 'capos: unexpected argument (expected one quoted prompt or --check)' >&2
+    exit 2
+fi
+case "${1-}" in
+    --check) ;;
+    -*) echo 'capos: unsupported option (expected one prompt or --check)' >&2; exit 2 ;;
+    *) set -- -- "$@" ;;
+esac
+"#;
 
 fn name(value: &str) -> bool {
     value.len() <= 64
@@ -236,7 +268,15 @@ impl Profile {
             toml::from_str(&policy).map_err(|e| anyhow!("catalog.toml: {}", e.message()))?;
         let project: Project =
             toml::from_str(&data).map_err(|e| anyhow!("capos.toml: {}", e.message()))?;
-        ensure!(!project.apps.is_empty(), "no apps requested");
+        ensure!(
+            !project.apps.is_empty() || !project.codex.is_empty() || !project.claude.is_empty(),
+            "no apps requested"
+        );
+        ensure!(
+            (project.codex.is_empty() && project.claude.is_empty())
+                || cfg!(all(target_os = "macos", target_arch = "aarch64")),
+            "Native profiles require Apple Silicon macOS"
+        );
 
         let mut hash = Sha256::new();
         for part in [
@@ -253,8 +293,24 @@ impl Profile {
             &directory.try_clone()?.into_std_file().metadata()?,
         );
         let cli = trusted(&mut hash, &root, &std::env::current_exe()?, false)?;
-        let helper = trusted(&mut hash, &root, &catalog.helper, false)?;
-        let libkrun = trusted(&mut hash, &root, &catalog.libkrun, false)?;
+        let runtime = if project.apps.is_empty() {
+            None
+        } else {
+            Some((
+                trusted(
+                    &mut hash,
+                    &root,
+                    &catalog.helper.context("missing VM helper")?,
+                    false,
+                )?,
+                trusted(
+                    &mut hash,
+                    &root,
+                    &catalog.libkrun.context("missing libkrun")?,
+                    false,
+                )?,
+            ))
+        };
         let mut apps = BTreeMap::new();
         let mut commands = BTreeSet::new();
         for (id, request) in project.apps {
@@ -331,14 +387,33 @@ impl Profile {
                 },
             );
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let codex = agents::resolve(
+            project.codex,
+            catalog.codex,
+            &mut commands,
+            &mut hash,
+            &root,
+        )?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let claude = agents::resolve(
+            project.claude,
+            catalog.claude,
+            &mut commands,
+            &mut hash,
+            &root,
+        )?;
         let fingerprint = format!("{:x}", hash.finalize());
         Ok(Self {
             config,
             root,
             cli,
-            helper,
-            libkrun,
+            runtime,
             apps,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            codex,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            claude,
             fingerprint,
         })
     }
@@ -367,11 +442,11 @@ impl Profile {
         if let Some(name) = name {
             self.app(&name, args)?;
         }
-        println!(
-            "project {:?}\nhelper {:?}\nlibkrun {:?}",
-            self.root, self.helper, self.libkrun
-        );
-        println!("offline | 2 CPUs | 4096 MiB | 600 s | 512 MiB control limit");
+        println!("project {:?}", self.root);
+        if let Some((helper, libkrun)) = &self.runtime {
+            println!("helper {helper:?}\nlibkrun {libkrun:?}");
+            println!("offline | 2 CPUs | 4096 MiB | 600 s | 512 MiB control limit");
+        }
         for (id, app) in &self.apps {
             let tool = &app.tool;
             println!(
@@ -394,6 +469,14 @@ impl Profile {
                     "  private Cargo target cache: executable guest data, 64 MiB, 1 hour, exact inputs only"
                 );
             }
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        for (id, preset) in &self.codex {
+            preset.plan(id);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        for (id, preset) in &self.claude {
+            preset.plan(id);
         }
         println!("fingerprint {}", self.fingerprint);
         Ok(ExitCode::SUCCESS)
@@ -428,8 +511,28 @@ impl Profile {
         let token = self.approval()?;
         let path = self.config.join(&token);
         let search = std::env::var_os("PATH").unwrap_or_default();
-        for app in self.apps.values() {
-            let command = &app.tool.command;
+        let wrappers = self
+            .apps
+            .iter()
+            .map(|(id, app)| (id, &app.tool.command, None::<&str>));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let wrappers = wrappers
+            .chain(
+                self.codex
+                    .iter()
+                    .map(|(id, preset)| (id, &preset.command, Some("codex"))),
+            )
+            .chain(
+                self.claude
+                    .iter()
+                    .map(|(id, preset)| (id, &preset.command, Some("claude"))),
+            );
+        for (_, command, client) in wrappers.clone() {
+            // Only the matching native client may replace its own command.
+            // Its executable was pinned outside the project during approval.
+            if client == Some(command.as_str()) {
+                continue;
+            }
             for dir in std::env::split_paths(&search) {
                 ensure!(
                     dir == path || !dir.join(command).exists(),
@@ -441,22 +544,31 @@ impl Profile {
             let temp = tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir_in(&self.config)?;
-            for (id, app) in &self.apps {
+            for (id, command, client) in wrappers {
                 let mut wrapper = File::options()
                     .write(true)
                     .create_new(true)
                     .mode(0o700)
-                    .open(temp.path().join(&app.tool.command))?;
+                    .open(temp.path().join(command))?;
                 let quote = |p: &Path| -> Result<String> {
                     Ok(format!("'{}'", text(p)?.replace('\'', r"'\''")))
                 };
-                writeln!(
-                    wrapper,
-                    "#!/bin/sh\nexec {} --config-dir {} exec --app {id} --project {} --profile {token} -- \"$@\"",
-                    quote(&self.cli)?,
-                    quote(&self.config)?,
-                    quote(&self.root)?
-                )?;
+                writeln!(wrapper, "#!/bin/sh")?;
+                let cli = quote(&self.cli)?;
+                let config = quote(&self.config)?;
+                let root = quote(&self.root)?;
+                if let Some(client) = client {
+                    wrapper.write_all(NATIVE_ARGS.as_bytes())?;
+                    writeln!(
+                        wrapper,
+                        r#"exec {cli} --config-dir {config} {client} --profile {id} --project {root} --activation {token} "$@""#
+                    )?;
+                } else {
+                    writeln!(
+                        wrapper,
+                        r#"exec {cli} --config-dir {config} exec --app {id} --project {root} --profile {token} -- "$@""#
+                    )?;
+                }
             }
             fs::rename(temp.path(), &path)?;
         }
@@ -464,21 +576,32 @@ impl Profile {
         Ok(ExitCode::SUCCESS)
     }
 
-    pub fn review_target(mut self, name: &str, token: &str) -> Result<(PathBuf, DirWorkspace)> {
+    pub fn review_target(
+        mut self,
+        name: &str,
+        token: &str,
+        codex: bool,
+    ) -> Result<(PathBuf, DirWorkspace)> {
         ensure!(self.approval()? == token, "project approval changed");
+        if codex {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                ensure!(
+                    self.codex.get(name).is_some_and(|preset| preset.review),
+                    "Codex review access required"
+                );
+                let workspace = DirWorkspace::open(&self.root)?;
+                return Ok((self.root, workspace));
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            anyhow::bail!("Native profiles require Apple Silicon macOS");
+        }
         let app = self.apps.remove(name).context("unknown app")?;
         ensure!(app.mode == Mode::Review, "review access required");
         Ok((self.root.join(app.tool.workspace), app.grant))
     }
 
-    pub fn run(
-        mut self,
-        name: &str,
-        profile: Option<String>,
-        steps: Vec<Vec<String>>,
-        limits: Limits,
-        defer: bool,
-    ) -> Result<ExitCode> {
+    fn check_activation(&self, profile: Option<&str>) -> Result<String> {
         let token = self.approval()?;
         if let Some(profile) = profile {
             ensure!(
@@ -489,6 +612,18 @@ impl Profile {
                 "inactive wrapper or outside approved project"
             );
         }
+        Ok(token)
+    }
+
+    pub fn run(
+        mut self,
+        name: &str,
+        profile: Option<String>,
+        steps: Vec<Vec<String>>,
+        limits: Limits,
+        defer: bool,
+    ) -> Result<ExitCode> {
+        let token = self.check_activation(profile.as_deref())?;
         ensure!(!steps.is_empty(), "missing app invocation");
         for (index, args) in steps.iter().enumerate() {
             self.app(name, args)
@@ -552,9 +687,10 @@ impl Profile {
         } else {
             None
         };
+        let (helper, libkrun) = self.runtime.context("missing VM runtime")?;
         let vm = VmExecutor::new(VmConfig {
-            helper: self.helper,
-            libkrun: self.libkrun,
+            helper,
+            libkrun,
             rootfs: tool.rootfs,
             cpus: limits.cpus.unwrap_or(2),
             ram_mib: limits.ram_mib.unwrap_or(4096),
@@ -613,6 +749,15 @@ fn invocation(tool: &Tool, lang: bool, steps: Vec<Vec<String>>) -> Result<Vec<St
         }
     }
     Ok(argv)
+}
+
+// Native clients must not resolve back to their own activation wrappers.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn is_wrapper(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .is_some_and(name_token)
 }
 
 fn name_token(token: &str) -> bool {

@@ -25,10 +25,22 @@ pub struct Options {
     /// Use installed macOS Claude Code with Keychain subscription login.
     #[arg(long, conflicts_with_all = ["review", "cpus", "ram_mib", "control_mib"])]
     native: bool,
+    /// Load an approved native Claude profile from this project (default current directory).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[arg(long, value_name = "NAME", conflicts_with_all = [
+        "native", "binary", "exclude", "exclude_gitignore", "project_mib", "project_entries",
+        "review", "subscription", "max_requests", "pipe", "tty", "timeout", "cpus", "ram_mib",
+        "control_mib",
+    ])]
+    profile: Option<String>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[arg(long, hide = true, requires = "profile")]
+    activation: Option<String>,
     /// Linux guest binary (or CAPOS_CLAUDE_BIN). With --native, trusted host CLI (default PATH).
     #[arg(long)]
     binary: Option<PathBuf>,
     /// Expose a copy of this directory to inference. Discard changes.
+    /// With --profile, select the approved project root.
     #[arg(long, conflicts_with = "review")]
     project: Option<PathBuf>,
     /// Skip an exact file or directory name at any depth in a native project. Repeatable.
@@ -60,9 +72,32 @@ pub struct Options {
     streams: Streams,
     #[command(flatten)]
     limits: Limits,
-    /// Claude Code arguments. capOS adds --print unless --tty is used.
+    /// Claude Code arguments. Profiles accept at most one literal prompt.
+    /// capOS adds --print unless --tty is used.
     #[arg(last = true, value_name = "ARG")]
     argv: Vec<String>,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Options {
+    fn resolve_profile(mut self, config: Option<PathBuf>) -> Result<Self> {
+        if let Some(name) = &self.profile {
+            ensure!(
+                self.argv.len() <= 1 && self.argv.first().is_none_or(|s| !s.starts_with('-')),
+                "Claude profiles accept only one prompt that does not begin with '-'"
+            );
+            let root = self.project.unwrap_or_else(|| ".".into());
+            let (preset, project) =
+                profile::Profile::load(config, root)?.claude(name, self.activation.as_deref())?;
+            self.native = true;
+            self.binary = Some(preset.binary);
+            self.project = Some(project);
+            self.streams.tty = preset.tty && !self.check;
+            self.max_requests = preset.max_requests;
+            self.limits.timeout = Some(preset.timeout);
+        }
+        Ok(self)
+    }
 }
 
 fn exclude_name(name: &str) -> Result<String, String> {
@@ -124,6 +159,8 @@ const LAUNCH: &str = r#"
 "#;
 
 pub fn run(config: Option<PathBuf>, options: Options) -> Result<ExitCode> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let options = options.resolve_profile(config.clone())?;
     #[cfg(not(target_os = "macos"))]
     ensure!(!options.native, "--native requires macOS");
     if options.check {

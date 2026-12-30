@@ -296,6 +296,7 @@ fn loaded_files(envrc: &str) -> Vec<String> {
             .map(|word| word.trim_matches(['"', '\'']));
         let (first, second) = (words.next(), words.next());
         match (first, second) {
+            (Some("use"), Some("capos")) | (Some("use_capos"), _) => files.push("capos.toml"),
             (Some("use"), Some("flake")) => match words.next() {
                 None | Some(".") => files.extend(flake),
                 Some(named) if named.starts_with(".#") => files.extend(flake),
@@ -484,7 +485,7 @@ mod tests {
         let tree = Tree::with(&[
             (
                 ".envrc",
-                "# comment\nuse flake\ndotenv_if_exists .env.local\n",
+                "# comment\nuse flake\nuse capos\ndotenv_if_exists .env.local\n",
             ),
             (
                 "sub/.envrc",
@@ -493,6 +494,7 @@ mod tests {
             ("plain/.envrc", "export FOO=bar\n"),
         ]);
         for path in [
+            "capos.toml",
             "flake.nix",
             "flake.lock",
             ".env.local",

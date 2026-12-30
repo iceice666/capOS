@@ -18,6 +18,7 @@ use capos::handlers::{Error, ExecResult, Executor, Handler, HandlerSet, Outcome,
 
 use super::changeset::NativeReview;
 use super::native::{self, Sandbox};
+use super::profile::Profile;
 use super::{Streams, execute_vm};
 
 mod home;
@@ -25,14 +26,24 @@ mod login;
 mod settings;
 
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("mode").required(true).args(["native", "profile"])))]
 pub struct Options {
     /// Run a trusted installed macOS CLI. Requires Apple Silicon.
-    #[arg(long, required = true)]
+    #[arg(long)]
     native: bool,
+    /// Load an approved Codex profile from this project (default current directory).
+    #[arg(long, value_name = "NAME", conflicts_with_all = [
+        "binary", "review", "tty", "pipe", "subscription", "inherit_config", "model",
+        "timeout", "max_requests",
+    ])]
+    profile: Option<String>,
+    #[arg(long, hide = true, requires = "profile", conflicts_with = "native")]
+    activation: Option<String>,
     /// Trusted native executable or npm codex.js (default PATH).
     #[arg(long)]
     binary: Option<PathBuf>,
     /// Copy this project, skipping .git, .codex, common secrets and .gitignore matches.
+    /// With --profile, select the approved project root.
     #[arg(long)]
     project: Option<PathBuf>,
     /// Save changes on success for later diff/apply. Otherwise discard edits.
@@ -50,7 +61,7 @@ pub struct Options {
     /// Import selected model and terminal preferences from the host Codex config.toml.
     #[arg(long)]
     inherit_config: bool,
-    /// Answer locally with a synthetic stream. No credentials or upstream.
+    /// Answer locally without credentials or upstream. Profiles run this check without a TTY.
     #[arg(long)]
     check: bool,
     /// Limit valid inference attempts across all tools and retries.
@@ -69,7 +80,7 @@ pub struct Options {
 
 // Resolve npm's launcher without running JS outside Seatbelt or granting
 // access to the whole node_modules tree.
-fn binary(path: Option<PathBuf>) -> Result<PathBuf> {
+pub(crate) fn binary(path: Option<PathBuf>) -> Result<PathBuf> {
     let cli = native::executable("codex", path)?;
     if !cli.ends_with("bin/codex.js") {
         return Ok(cli);
@@ -94,7 +105,7 @@ fn binary(path: Option<PathBuf>) -> Result<PathBuf> {
 
 // Some models route even shell commands through this bundled executable.
 // Resolve it beside the native CLI, never via PATH or the project directory.
-fn code_mode_host(cli: &Path) -> Option<PathBuf> {
+pub(crate) fn code_mode_host(cli: &Path) -> Option<PathBuf> {
     if !cli.ends_with("codex") {
         return None;
     }
@@ -138,20 +149,41 @@ struct Codex {
     interrupts: Interrupts,
 }
 
-pub fn run(config: Option<PathBuf>, options: Options) -> Result<ExitCode> {
+pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
+    let (binary, project, approval) = if let Some(name) = options.profile {
+        let root = options.project.unwrap_or_else(|| ".".into());
+        let (profile, approval) =
+            Profile::load(config.clone(), root)?.codex(&name, options.activation.as_deref())?;
+        options.subscription = profile.subscription;
+        options.inherit_config = profile.inherit_config;
+        options.review = profile.review;
+        options.tty = profile.tty && !options.check;
+        options.model = profile.model;
+        options.max_requests = profile.max_requests;
+        options.timeout = profile.timeout;
+        (
+            profile.binary,
+            Some(approval.project.clone()),
+            Some(approval),
+        )
+    } else {
+        let project = options
+            .project
+            .map(|path| path.canonicalize().context("cannot open Codex project"))
+            .transpose()?;
+        (binary(options.binary)?, project, None)
+    };
     let streams = Streams {
         pipe: options.pipe,
         tty: options.tty,
     };
     native::validate(&streams)?;
-    ensure!(
-        options.check || options.tty || options.pipe || options.prompt.is_some(),
-        "pass a prompt after -- or use --pipe or --tty"
-    );
-    let project = options
-        .project
-        .map(|path| path.canonicalize().context("cannot open Codex project"))
-        .transpose()?;
+    if !options.check && !options.tty && !options.pipe && options.prompt.is_none() {
+        if approval.is_some() {
+            bail!("non-interactive Codex profile requires a prompt after --");
+        }
+        bail!("pass a prompt after -- or use --pipe or --tty");
+    }
     let mut route = match (options.subscription, options.check) {
         (true, true) => CodexInference::check_subscription(),
         (false, true) => CodexInference::check(),
@@ -186,7 +218,7 @@ pub fn run(config: Option<PathBuf>, options: Options) -> Result<ExitCode> {
     let route = Arc::new(route);
     let session = Codex {
         root: native::staging_root()?,
-        binary: binary(options.binary)?,
+        binary,
         settings: settings::render(&base_url, options.inherit_config, project.as_deref())?,
         streams,
         timeout: Duration::from_secs(options.timeout),
@@ -255,7 +287,7 @@ pub fn run(config: Option<PathBuf>, options: Options) -> Result<ExitCode> {
             "no valid Responses request reached the offline check"
         );
         if let Some(review) = review {
-            review.save()?;
+            review.save(approval)?;
         }
     }
     Ok(status)

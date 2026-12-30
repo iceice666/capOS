@@ -76,7 +76,7 @@ impl Record {
         let config = profile::config_path(Some(config.to_owned()), &self.target.canonicalize()?)?;
         if let Some(app) = &self.approval {
             let (path, grant) = Profile::load(Some(config), app.project.clone())?
-                .review_target(&app.name, &app.token)?;
+                .review_target(&app.name, &app.token, self.codex)?;
             ensure!(path == self.target, "review target changed");
             Ok(grant)
         } else {
@@ -155,12 +155,12 @@ impl NativeReview {
         })
     }
 
-    pub fn save(self) -> Result<()> {
+    pub fn save(self, approval: Option<Approval>) -> Result<()> {
         let changes = self.snapshot.codex_changes()?;
         if !changes.is_empty() {
             let receipt = Receipt::default();
             receipt
-                .attach(self.config, self.target, self.snapshot, None, true)
+                .attach(self.config, self.target, self.snapshot, approval, true)
                 .export(&changes)?;
             receipt.report();
         }
@@ -211,7 +211,6 @@ pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCo
     let record: Record = serde_json::from_slice(&header)?;
     let grant = record.grant(&config)?;
     let snapshot = if record.codex {
-        ensure!(record.approval.is_none(), "invalid native change set");
         Snapshot::capture_codex(grant, &record.target, None)?
     } else {
         Snapshot::capture(grant, &record.target)?
@@ -281,7 +280,7 @@ mod tests {
         let review = NativeReview::stage(Some(config.clone()), &project, &work)?;
         assert!(!work.join(".aws").exists());
         fs::write(work.join("file"), "changed\n")?;
-        review.save()?;
+        review.save(None)?;
         assert_eq!(fs::read(project.join("file"))?, b"host\n");
         let file = fs::read_dir(&config)?.next().unwrap()?;
         let name = file.file_name();

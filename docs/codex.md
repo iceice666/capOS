@@ -35,6 +35,53 @@ target/debug/capos codex --native --subscription --inherit-config --project . --
 - 只匯入列入清單的欄位。專案信任、遠端主機、設定組合（profiles）、自訂指令、供應商、憑證、權限、外掛、代理、MCP 和 hooks 都不會從設定檔匯入。登入方式仍由 `--subscription` 決定，`--check --inherit-config` 可以離線驗證偏好。
 - Codex 設定目錄與專案不能互相包含。設定檔上限 1 MiB，須為本人擁有、群組及其他人不可寫入的一般檔案，不能是符號連結或多重硬連結。指定匯入後，若檔案不存在、無法安全讀取、TOML 語法錯誤或偏好型別不符，capOS 會在啟動 Codex 前停止。
 
+## 用 profile 直接啟動
+
+本專案的 [capos.toml](../capos.toml) 請求 Codex 的 `review` 和 Claude 的 `read`。在專案外的 `~/.config/capos/catalog.toml` 加入以下設定，將兩個 `binary` 改成可信的絕對路徑。請在離開專案後用 `command -v codex` 和 `command -v claude` 查詢原本的啟動程式。原生 profile 不需要 VM 映像、helper 或 libkrun。
+
+```toml
+[codex.review]
+command = "codex"
+binary = "/opt/homebrew/bin/codex"
+subscription = true
+inherit_config = true
+review = true
+tty = true
+
+[claude.read]
+command = "claude"
+binary = "/opt/homebrew/bin/claude"
+tty = true
+```
+
+Codex 設定等同於在專案根目錄執行 `capos codex --native --subscription --inherit-config --project . --review --tty`。可在私人設定加上 `model`、`max_requests` 和 `timeout`。逾時預設及上限為 600 秒，預設不限制請求次數。[Claude 原生 profile](claude-code.md#從專案直接執行-claude) 使用鑰匙圈登入，提供唯讀工具。其他專案若只需要 Codex，專案檔寫 `codex = ["review"]` 即可。
+
+請用專案外安裝的 capos，例如 `~/.local/bin/capos`，執行以下命令。私人設定目錄須為 0700。先檢查 `plan` 列出的所有指令、專案路徑、登入方式和連線目的地，再將 `FINGERPRINT` 換成該份計畫的完整指紋。
+
+```sh
+capos plan
+capos approve --fingerprint FINGERPRINT
+capos codex --profile review --check
+capos codex --profile review
+```
+
+搭配 [direnv 整合](general-purpose-execution.md#direnv-與-home-manager)，在可信專案執行 `direnv allow`，若提示 `capos.toml` 需要核准，請檢查後再次執行。之後進入專案只會將指令加入 PATH，手動執行才會啟動 Codex。
+
+```sh
+command -v codex
+command -v claude
+codex --check
+claude --check
+codex
+claude '檢查最近改動'
+```
+
+請確認兩個指令都指向 `~/.config/capos/` 下的啟用目錄。只有在 direnv 成功載入、且 shell 沒有同名別名或函式攔截時，直接執行才會套用規則。離開專案後會恢復原本的指令。需要明確指定沙箱時，可直接使用 `capos codex --profile review` 或 `capos claude --profile read`。
+
+專案內的同名指令接受零個參數、一個不以 `-` 開頭的提示，或單獨的 `--check`。離線檢查會跳過互動模式。其他旗標會被拒絕。從子目錄啟動仍使用核准的專案根目錄。
+
+專案請求、私人 catalog、capOS 或 Codex 執行檔變更後，請重新檢查計畫並核准。`capos revoke` 會讓舊快捷指令和未套用的 profile 變更集失效，仍可用 `capos discard ID` 清除。
+
 ## 離線驗證
 
 ```sh

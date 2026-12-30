@@ -82,6 +82,7 @@ macos-codex-native:
     target/debug/capos codex --native --check --max-requests 1
     target/debug/capos codex --native --subscription --check --max-requests 1
     cargo test -p capos --bin capos codex::tests::installed_codex_executes_a_shell_command_offline -- --ignored --exact
+    bash probes/check-codex-profile.sh
 
 # Test the installed macOS client with dummy credentials and no upstream.
 [macos]

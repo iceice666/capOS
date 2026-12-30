@@ -1,8 +1,14 @@
 # 在 capOS 裡只開放 Claude Code 推論
 
-`capos claude` 預設每次啟動一台新的 Linux microVM，只提供 Linux 版 Claude Code 和空白的暫存 HOME，不掛載目前目錄、主機的 Claude 設定或登入狀態。加上 `--subscription` 才會提供 VM 訂閱登入資料。Apple Silicon 也可用 `--native` 在 macOS 沙箱內沿用鑰匙圈登入。這項限制只適用於從這個入口啟動的程式。直接在主機執行 `claude` 不受影響。
+`capos claude` 預設每次啟動一台新的 Linux microVM，只提供 Linux 版 Claude Code 和空白的暫存 HOME，不掛載目前目錄、主機的 Claude 設定或登入狀態。加上 `--subscription` 才會提供 VM 訂閱登入資料。Apple Silicon 也可用 `--native` 或核准的 `--profile` 在 macOS 沙箱內沿用鑰匙圈登入。
 
 **只開放可以傳給 Anthropic 的檔案。** 即使封鎖所有其他端點，推論仍會傳送提示、系統指令、工具定義及結果。程式可以把任何讀得到的內容放進這些欄位，也可以另發一個符合格式的推論請求。capOS 無法從格式判斷用途，也無法控制服務端收到資料後如何處理。若資料完全不能外傳，請用[離線執行](general-purpose-execution.md#離線執行)。
+
+## 從專案直接執行 Claude
+
+按照 [direnv 和私人 catalog 設定](codex.md#用-profile-直接啟動) 核准本專案後，確認 `command -v claude` 指向 capOS 私人啟用目錄。執行 `claude` 即使用 `capos claude --profile read`。原生 profile 將已套用 .gitignore 及[憑證排除清單](codex.md#隔離範圍)的專案副本提供給 Claude，僅開啟 Read、Glob、Grep，結束後丟棄變更。可在私人 catalog 中限制 `timeout` 和 `max_requests`。
+
+正式執行會開放 macOS 登入鑰匙圈，提示與專案內容可能傳給 Anthropic。要離線測試可用 `capos claude --profile read --check`，不使用鑰匙圈。離開專案後，direnv 會還原 PATH。
 
 ## 避免雲端憑證外流
 

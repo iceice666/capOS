@@ -305,7 +305,9 @@ capos discard "$id"
 
 把可信的 capos 執行檔連結至 `~/.local/bin/capos`，並將 [capos.sh](../integrations/direnv/capos.sh) 安裝到使用者的 `~/.config/direnv/lib/capos.sh`。也可以在 Home Manager 的 `imports` 加入 `(import /path/to/capOS/integrations/home-manager.nix { caposBin = "/opt/capos/target/debug/capos"; })`。私人 catalog 和核准紀錄由使用者管理。
 
-在可信專案的 `.envrc` 加入 `use capos`。先完成 capOS 的 plan 和 approve，再依 direnv 的提示分別核准 `.envrc` 與 `capos.toml`。整合使用 [require_allowed](https://direnv.net/man/direnv-stdlib.1.html) 追蹤相對路徑 `capos.toml`，缺少該函式時拒絕自動啟用。direnv 核准不會代替 capOS 授權。Nix 開發環境提供 direnv，Apple Silicon 可執行 `nix develop -c just macos-profile`，在獨立 HOME 測試完整流程。
+在可信專案的 `.envrc` 加入 `use capos`。先完成 capOS 的 plan 和 approve，再依 direnv 的提示分別核准 `.envrc` 與 `capos.toml`。整合使用 [require_allowed](https://direnv.net/man/direnv-stdlib.1.html) 追蹤相對路徑 `capos.toml`。缺少這個函式的舊版 direnv 只接受明列完整檔案內容的寫法，例如 `use capos 'codex = ["review"]'`。引號內文字加上一個換行必須與檔案逐位元組相符。兩種方式都需要 capOS 授權。
+
+Apple Silicon 可執行 `nix develop -c just macos-profile` 測試離線 VM，或用 `nix develop -c just macos-codex-native` 測試 [Codex profile](codex.md#用-profile-直接啟動)。兩者使用獨立的 HOME。若專案本身就是 capOS，請在專案外安裝一份可信的 capos 執行檔，指向專案內 `target` 的符號連結無法通過檢查。
 
 ### Apple Silicon 實測與第一階段整合
 
