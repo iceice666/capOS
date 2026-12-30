@@ -127,18 +127,37 @@ impl Changes {
 
     /// The same changes without those that `taken_out` names.
     pub fn without(&self, taken_out: impl Fn(&Change) -> bool) -> io::Result<Self> {
-        let kept = || {
-            self.list
-                .iter()
-                .zip(&self.origin)
-                .filter(|(c, _)| !taken_out(c))
-        };
-        Ok(Self {
+        // Clearing an ancestor would also delete an excluded file. Skip
+        // that operation while still replaying approved siblings.
+        let mut protected = BTreeSet::new();
+        let mut kept = Vec::new();
+        for (change, origin) in self.list.iter().zip(&self.origin) {
+            if taken_out(change) {
+                protected.extend(std::path::Path::new(change.path()).ancestors().skip(1));
+            } else {
+                kept.push((change, *origin));
+            }
+        }
+        let mut rest = Self {
             archive: self.archive.try_clone()?,
-            list: kept().map(|(change, _)| change.clone()).collect(),
-            origin: kept().map(|(_, origin)| *origin).collect(),
+            list: Vec::new(),
+            origin: Vec::new(),
             unusable: self.unusable.clone(),
-        })
+        };
+        for (change, origin) in kept {
+            if protected.contains(std::path::Path::new(change.path()))
+                && !change.is_only_a_directory()
+            {
+                rest.unusable.push(Refusal {
+                    path: change.path().into(),
+                    why: "replacing this directory would remove an excluded path".into(),
+                });
+                continue;
+            }
+            rest.list.push(change.clone());
+            rest.origin.push(origin);
+        }
+        Ok(rest)
     }
 
     pub fn list(&self) -> &[Change] {

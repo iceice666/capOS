@@ -225,8 +225,12 @@ pub fn of_export(workspace: &dyn Workspace, changes: &Changes) -> Review {
                 }
                 let mut new = Vec::new();
                 content.read_to_end(&mut new)?;
-                let old = match workspace.read(path) {
-                    Ok(old) => Some(old),
+                let old = match workspace.read_for_review(path, MAX_COMPARED) {
+                    Ok(Some(old)) => Some(old),
+                    Ok(None) => {
+                        parts.list("written", format!("{name}{runnable}, {size} bytes (previous file too large to compare)"));
+                        return Ok(());
+                    }
                     Err(Error::NotFound(_)) => None,
                     // Something that is not a file, or cannot be read.
                     Err(_) => {
@@ -280,11 +284,16 @@ pub fn of_write(workspace: &dyn Workspace, path: &str, data: &[u8]) -> String {
     if in_git(path) {
         return text;
     }
-    let old = workspace.read(path).ok();
-    let small = |bytes: &[u8]| bytes.len() as u64 <= MAX_COMPARED;
-    if small(data) && old.as_deref().is_none_or(small) {
-        text.push_str(&compare(path, old.as_deref(), data, LINES_PER_FILE));
+    if data.len() as u64 > MAX_COMPARED {
+        return text;
     }
+    let old = match workspace.read_for_review(path, MAX_COMPARED) {
+        Ok(Some(bytes)) => Some(bytes),
+        Err(Error::NotFound(_)) => None,
+        Ok(None) => return text + "(previous file too large to compare)\n",
+        Err(_) => return text + "(previous file could not be read)\n",
+    };
+    text.push_str(&compare(path, old.as_deref(), data, LINES_PER_FILE));
     text
 }
 
@@ -303,6 +312,23 @@ mod tests {
         }
         let workspace = DirWorkspace::open(temp.path()).unwrap();
         (temp, workspace)
+    }
+
+    #[test]
+    fn both_reviews_skip_large_previous_files() {
+        let (_temp, workspace) = workspace(&[("old", &"x".repeat(MAX_COMPARED as usize + 1))]);
+        assert_eq!(
+            workspace.read_for_review("old", MAX_COMPARED).unwrap(),
+            None
+        );
+        let changes = Packed::new().file("old", "small").changes();
+        for review in [
+            of_export(&workspace, &changes).text,
+            of_write(&workspace, "old", b"small"),
+        ] {
+            assert!(review.contains("too large to compare"));
+            assert!(review.len() < 256);
+        }
     }
 
     #[test]

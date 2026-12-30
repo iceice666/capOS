@@ -66,6 +66,8 @@ pub trait Workspace: Send + Sync {
     fn describe(&self) -> String;
     fn list(&self, path: &str) -> Outcome<Vec<String>>;
     fn read(&self, path: &str) -> Outcome<Vec<u8>>;
+    /// Reads at most limit bytes for a review, returning None for larger files.
+    fn read_for_review(&self, path: &str, limit: u64) -> Outcome<Option<Vec<u8>>>;
     fn write(&self, path: &str, data: &[u8]) -> Outcome<()>;
     /// A handler limited to a directory inside this tree. It keeps every
     /// restriction this handler has.

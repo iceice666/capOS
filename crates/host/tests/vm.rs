@@ -661,7 +661,7 @@ fn every_kind_of_change_a_vm_makes_comes_back() {
         .unwrap()
         .permissions()
         .mode();
-    assert_eq!(mode & 0o111, 0o111);
+    assert_eq!(mode & 0o777, 0o700);
     let leftovers: Vec<_> = std::fs::read_dir(&inside)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())

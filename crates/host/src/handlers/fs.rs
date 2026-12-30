@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, OpenOptions, Permissions, PermissionsExt};
+use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt, Permissions, PermissionsExt};
 
 use super::changes::{Change, Changes, Refusal};
 use super::export_check::{Check, MAX_CHECKED};
@@ -150,20 +150,43 @@ impl DirWorkspace {
     fn put(&self, path: &str, content: &mut dyn Read, executable: bool) -> Result<(), String> {
         let text = |error: io::Error| error.to_string();
         self.make_parent(path)?;
-        if matches!(self.dir.symlink_metadata(path), Ok(m) if m.is_dir()) {
-            self.clear(path)?;
+        let existing = match self.dir.symlink_metadata(path) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(text(e)),
+        };
+        // Keep ordinary permission bits. The archive carries only a boolean
+        // for executability, so a newly enabled execute bit is owner-only.
+        let mut mode = existing
+            .as_ref()
+            .filter(|m| m.is_file())
+            .map_or(0o600, |m| m.permissions().mode() & 0o777);
+        if !executable {
+            mode &= !0o111;
+        } else if mode & 0o111 == 0 {
+            mode |= 0o100;
         }
         let path = Path::new(path);
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let beside = path.with_file_name(format!(".{name}.capos-new"));
-        let _ = self.dir.remove_file(&beside);
+        let (beside, mut file) = loop {
+            let mut random = [0; 16];
+            getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+            let id = u128::from_ne_bytes(random);
+            let beside = path.with_file_name(format!(".capos-{id:032x}"));
+            match self.dir.open_with(
+                &beside,
+                OpenOptions::new().write(true).create_new(true).mode(0o600),
+            ) {
+                Ok(file) => break (beside, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(text(e)),
+            }
+        };
         let written = (|| {
-            let mut file = self
-                .dir
-                .open_with(&beside, OpenOptions::new().write(true).create_new(true))?;
             io::copy(content, &mut file)?;
-            let mode = if executable { 0o755 } else { 0o644 };
             file.set_permissions(Permissions::from_mode(mode))?;
+            if existing.is_some_and(|m| m.is_dir()) {
+                self.dir.remove_dir_all(path)?;
+            }
             self.dir.rename(&beside, &self.dir, path)
         })();
         if written.is_err() {
@@ -190,6 +213,15 @@ impl Workspace for DirWorkspace {
 
     fn read(&self, path: &str) -> Outcome<Vec<u8>> {
         self.dir.read(path).map_err(|e| convert(e, path))
+    }
+
+    fn read_for_review(&self, path: &str, limit: u64) -> Outcome<Option<Vec<u8>>> {
+        let file = self.dir.open(path).map_err(|e| convert(e, path))?;
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| convert(e, path))?;
+        Ok((bytes.len() as u64 <= limit).then_some(bytes))
     }
 
     fn write(&self, path: &str, data: &[u8]) -> Outcome<()> {
@@ -324,6 +356,10 @@ impl Workspace for ReadOnly {
         self.0.read(path)
     }
 
+    fn read_for_review(&self, path: &str, limit: u64) -> Outcome<Option<Vec<u8>>> {
+        self.0.read_for_review(path, limit)
+    }
+
     fn write(&self, _path: &str, _data: &[u8]) -> Outcome<()> {
         Err(Error::Denied("this workspace handle is read-only".into()))
     }
@@ -389,6 +425,10 @@ impl Workspace for Unreviewed {
 
     fn read(&self, path: &str) -> Outcome<Vec<u8>> {
         self.0.read(path)
+    }
+
+    fn read_for_review(&self, path: &str, limit: u64) -> Outcome<Option<Vec<u8>>> {
+        self.0.read_for_review(path, limit)
     }
 
     fn write(&self, path: &str, data: &[u8]) -> Outcome<()> {
@@ -481,7 +521,7 @@ mod tests {
         assert!(!inside.join("old/a.txt").exists(), "`old` was replaced");
         assert!(!inside.join("old/deep").exists(), "`old` was replaced");
         let mode = |path: &str| inside.join(path).metadata().unwrap().permissions().mode();
-        assert_eq!(mode("new/run.sh") & 0o111, 0o111);
+        assert_eq!(mode("new/run.sh") & 0o777, 0o700);
         assert_eq!(mode("edit.txt") & 0o111, 0);
     }
 
@@ -552,6 +592,33 @@ mod tests {
             own
         );
         assert!(inside.join("fine.txt").exists(), "the rest is kept");
+    }
+
+    #[test]
+    fn writes_keep_private_modes_and_unrelated_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, inside, workspace) = workspace();
+        let other = inside.join(".edit.txt.capos-new");
+        std::fs::write(&other, "mine").unwrap();
+        let path = inside.join("edit.txt");
+        for mode in [0o600, 0o700, 0o640, 0o750] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            workspace.write("edit.txt", b"changed").unwrap();
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, mode);
+        }
+        assert_eq!(std::fs::read(other).unwrap(), b"mine");
+        workspace.write("private", b"new").unwrap();
+        assert!(refused(&workspace, Packed::new().file("private", "again")).is_empty());
+        assert_eq!(
+            inside
+                .join("private")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[test]

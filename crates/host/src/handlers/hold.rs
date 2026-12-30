@@ -271,6 +271,10 @@ impl Workspace for Held<dyn Workspace> {
         self.inner.read(path)
     }
 
+    fn read_for_review(&self, path: &str, limit: u64) -> Outcome<Option<Vec<u8>>> {
+        self.inner.read_for_review(path, limit)
+    }
+
     fn write(&self, path: &str, data: &[u8]) -> Outcome<()> {
         self.gate.ask_with(
             self.inner.describe(),
@@ -559,6 +563,32 @@ mod tests {
         let outcome = held.export(&changes);
         let refused = outcome.map(|refusals| refusals.iter().map(ToString::to_string).collect());
         (temp, refused, outbox)
+    }
+
+    #[test]
+    fn excluding_a_file_preserves_it_under_a_replaced_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("config")).unwrap();
+        let local = temp.path().join("config/local");
+        std::fs::write(&local, "keep").unwrap();
+        let inner: Arc<dyn Workspace> = Arc::new(DirWorkspace::open(temp.path()).unwrap());
+        let held = Held::wrap(
+            inner,
+            Arc::new(|_: &Pending| Decision::AllowWithout(vec!["config/local".into()])),
+            Outbox::default(),
+        );
+        let changes = Packed::new()
+            .fresh_dir("config/")
+            .file("config/local", "discard")
+            .file("config/other", "approved")
+            .changes();
+        let refused = held.export(&changes).unwrap();
+        assert!(refused.iter().any(|r| r.path == "config"));
+        assert_eq!(std::fs::read(local).unwrap(), b"keep");
+        assert_eq!(
+            std::fs::read(temp.path().join("config/other")).unwrap(),
+            b"approved"
+        );
     }
 
     #[test]

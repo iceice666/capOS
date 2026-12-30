@@ -607,3 +607,31 @@ fn an_old_client_gets_a_body_that_ends_with_the_connection() {
         "2 MiB must arrive unchanged"
     );
 }
+
+#[test]
+fn shutdown_closes_idle_connections_and_waits_for_active_handlers() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let upstream = Upstream::http();
+    let (started, ready) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    let held: Arc<dyn Destination> = Held::wrap(
+        upstream.destination("/pkg", &["GET"]),
+        Arc::new(move |_: &Pending| {
+            started.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            finished.send(()).unwrap();
+            Decision::Reject("test".into())
+        }),
+        Outbox::default(),
+    );
+    let (_directory, proxy) = proxy(vec![held]);
+    let mut idle = connect(&proxy);
+    idle.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut client = connect(&proxy);
+    write!(client, "GET {}/pkg/item HTTP/1.1\r\n\r\n", upstream.origin).unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(proxy);
+    done.try_recv().unwrap();
+    assert_eq!(idle.read(&mut [0]).unwrap(), 0);
+}

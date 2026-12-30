@@ -114,20 +114,25 @@ fn request_detail(method: &str, path: &str, body: &Body<'_>) -> String {
     format!("{} {path} ({})", method.to_ascii_uppercase(), body.size())
 }
 
+/// Taking the log closes it to workers that outlive the executor.
+type ExecLog = Arc<Mutex<Option<Vec<AuditEntry>>>>;
+
 /// Puts a response body on the record when it ends in an error. A body is
 /// read after the request itself was recorded as done.
 struct Watched {
     body: Body<'static>,
     capability: String,
     detail: String,
-    log: Arc<Mutex<Vec<AuditEntry>>>,
+    log: ExecLog,
 }
 
 impl std::io::Read for Watched {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let result = self.body.read(buffer);
-        if let Err(error) = &result {
-            self.log.lock().unwrap().push(AuditEntry {
+        if let Err(error) = &result
+            && let Some(log) = self.log.lock().unwrap().as_mut()
+        {
+            log.push(AuditEntry {
                 capability: self.capability.clone(),
                 operation: "response to exec",
                 detail: self.detail.clone(),
@@ -143,7 +148,7 @@ impl std::io::Read for Watched {
 /// requests instead.
 struct Recorded {
     inner: Arc<dyn handlers::Destination>,
-    log: Arc<Mutex<Vec<AuditEntry>>>,
+    log: ExecLog,
 }
 
 impl handlers::Destination for Recorded {
@@ -168,13 +173,29 @@ impl handlers::Destination for Recorded {
     ) -> Outcome<handlers::Response> {
         let capability = self.inner.describe();
         let detail = request_detail(method, path, &body);
+        // Reserve the entry before dispatch so a request still waiting
+        // at the proxy shutdown deadline is visible in the final report.
+        let index = {
+            let mut guard = self.log.lock().unwrap();
+            let log = guard
+                .as_mut()
+                .ok_or_else(|| handlers::Error::Denied("execution ended".into()))?;
+            let index = log.len();
+            log.push(AuditEntry {
+                capability: capability.clone(),
+                operation: "request from exec",
+                detail: detail.clone(),
+                outcome: "still pending when execution ended".into(),
+            });
+            index
+        };
         let outcome = self.inner.request(method, path, headers, body);
-        self.log.lock().unwrap().push(entry(
-            capability.clone(),
-            "request from exec",
-            detail.clone(),
-            &outcome,
-        ));
+        if let Some(record) = self.log.lock().unwrap().as_mut().map(|log| &mut log[index]) {
+            record.outcome = match &outcome {
+                Ok(_) => "ok".into(),
+                Err(error) => error.to_string(),
+            };
+        }
         let response = outcome?;
         let length = response.body.length();
         let watched = Watched {
@@ -205,7 +226,7 @@ impl handlers::Destination for Recorded {
 /// changed comes back as one export, which this wrapper records.
 struct RecordedWorkspace {
     inner: Arc<dyn handlers::Workspace>,
-    log: Arc<Mutex<Vec<AuditEntry>>>,
+    log: ExecLog,
 }
 
 impl handlers::Workspace for RecordedWorkspace {
@@ -219,6 +240,10 @@ impl handlers::Workspace for RecordedWorkspace {
 
     fn read(&self, path: &str) -> Outcome<Vec<u8>> {
         self.inner.read(path)
+    }
+
+    fn read_for_review(&self, path: &str, limit: u64) -> Outcome<Option<Vec<u8>>> {
+        self.inner.read_for_review(path, limit)
     }
 
     fn write(&self, path: &str, data: &[u8]) -> Outcome<()> {
@@ -253,12 +278,14 @@ impl handlers::Workspace for RecordedWorkspace {
             }
             Err(error) => error.to_string(),
         };
-        self.log.lock().unwrap().push(AuditEntry {
-            capability: self.inner.describe(),
-            operation: "export from exec",
-            detail: changes.summary(),
-            outcome: result,
-        });
+        if let Some(log) = self.log.lock().unwrap().as_mut() {
+            log.push(AuditEntry {
+                capability: self.inner.describe(),
+                operation: "export from exec",
+                detail: changes.summary(),
+                outcome: result,
+            });
+        }
         outcome
     }
 }
@@ -413,7 +440,7 @@ impl caps::HostExecutor for State {
         grants: Vec<(String, caps::Capability)>,
     ) -> wasmtime::Result<Result<caps::ExecResult, caps::Error>> {
         let handler = self.table.get(&this)?.0.clone();
-        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::new(Mutex::new(Some(Vec::new())));
         let mut given: HandlerSet = Vec::with_capacity(grants.len());
         for (name, capability) in grants {
             let granted = match self.take(capability)? {
@@ -433,7 +460,7 @@ impl caps::HostExecutor for State {
         let detail = format!("{} with [{}]", argv.join(" "), names.join(", "));
         let outcome = handler.exec(&argv, given);
         // What the command asked for while it ran comes before its own end.
-        self.audit.append(&mut requests.lock().unwrap());
+        self.audit.extend(requests.lock().unwrap().take().unwrap());
         self.record(handler.describe(), "exec", detail, &outcome);
         Ok(outcome
             .map(|result| caps::ExecResult {
@@ -496,4 +523,35 @@ pub fn run(
         result,
         audit: std::mem::take(&mut store.data_mut().audit),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use handlers::Destination;
+    use handlers::hold::{Decision, Held, Outbox, Pending};
+    use handlers::net::{HttpDestination, Scope};
+
+    #[test]
+    fn closing_the_audit_keeps_pending_requests_and_blocks_late_dispatch() {
+        let log: ExecLog = Arc::new(Mutex::new(Some(Vec::new())));
+        let during_request = log.clone();
+        let destination: Arc<dyn Destination> = Arc::new(HttpDestination::new(
+            Scope::new("https://example.org/", &["GET"]).unwrap(),
+        ));
+        let inner = Held::wrap(
+            destination,
+            Arc::new(move |_: &Pending| {
+                let entries = during_request.lock().unwrap().take().unwrap();
+                assert_eq!(entries.len(), 1);
+                assert!(entries[0].outcome.contains("pending"));
+                Decision::Reject("test".into())
+            }),
+            Outbox::default(),
+        );
+        let recorded = Recorded { inner, log };
+        let request = || recorded.request("GET", "/item", &[], Body::empty());
+        assert!(matches!(request(), Err(handlers::Error::Rejected(_))));
+        assert!(matches!(request(), Err(handlers::Error::Denied(_))));
+    }
 }

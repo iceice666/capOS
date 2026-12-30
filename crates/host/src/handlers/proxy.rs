@@ -24,8 +24,8 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -72,9 +72,14 @@ impl Proxy {
         let service = Arc::new(Service {
             destinations,
             authority,
+            stopping: stop.clone(),
         });
         let stopping = stop.clone();
         let accepting = std::thread::spawn(move || {
+            let mut active: Vec<Weak<UnixStream>> = Vec::new();
+            // Each worker holds a sender until it exits. Disconnection
+            // signals that even workers serving upstream requests are done.
+            let (running, done) = mpsc::channel::<()>();
             for stream in listener.incoming() {
                 if stopping.load(Ordering::SeqCst) {
                     break;
@@ -82,11 +87,25 @@ impl Proxy {
                 match stream {
                     Ok(stream) => {
                         let service = service.clone();
-                        std::thread::spawn(move || service.serve(stream));
+                        active.retain(|socket| socket.strong_count() > 0);
+                        let stream = Arc::new(stream);
+                        active.push(Arc::downgrade(&stream));
+                        let worker = running.clone();
+                        std::thread::spawn(move || {
+                            service.serve(&stream);
+                            drop(worker);
+                        });
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(10)),
                 }
             }
+            for stream in active.iter().filter_map(Weak::upgrade) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            drop(running);
+            // A synchronous destination can be waiting for a remote peer
+            // or human approval. Bound the wait across all workers.
+            let _ = done.recv_timeout(Duration::from_secs(2));
         });
         Ok(Self {
             socket,
@@ -176,10 +195,11 @@ impl Authority {
 struct Service {
     destinations: Vec<Arc<dyn Destination>>,
     authority: Authority,
+    stopping: Arc<AtomicBool>,
 }
 
 impl Service {
-    fn serve(&self, stream: UnixStream) {
+    fn serve(&self, stream: &UnixStream) {
         let _ = stream.set_read_timeout(Some(IDLE));
         let _ = stream.set_write_timeout(Some(IDLE));
         let mut connection = Connection::new(stream);
@@ -190,7 +210,7 @@ impl Service {
 
     /// Serves a connection that has not started TLS: requests for `http://`
     /// URLs, or one `CONNECT`.
-    fn serve_plain(&self, connection: &mut Connection<UnixStream>) -> io::Result<()> {
+    fn serve_plain(&self, connection: &mut Connection<&UnixStream>) -> io::Result<()> {
         loop {
             let Some(mut head) = connection.read_head_or_refuse()? else {
                 return Ok(());
@@ -210,7 +230,11 @@ impl Service {
     }
 
     /// Answers a `CONNECT`, then serves the requests inside its TLS session.
-    fn serve_tunnel(&self, connection: &mut Connection<UnixStream>, head: &Head) -> io::Result<()> {
+    fn serve_tunnel(
+        &self,
+        connection: &mut Connection<&UnixStream>,
+        head: &Head,
+    ) -> io::Result<()> {
         let (origin, host) = match tunnel_origin(&head.target) {
             Ok(parts) => parts,
             Err(why) => return connection.refuse(400, &why),
@@ -289,6 +313,9 @@ impl Service {
             .chain(candidates)
             .find(|d| d.permits(&head.method, &head.target).is_ok())
             .unwrap_or(first);
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(Error::Failed("proxy stopped".into()));
+        }
         chosen.request(&head.method, &head.target, &head.headers, body)
     }
 }
