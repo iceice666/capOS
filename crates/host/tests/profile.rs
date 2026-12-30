@@ -21,7 +21,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        // The sandbox's TMPDIR can contain the access mode name.
+        let tmp = tempfile::Builder::new()
+            .prefix("scratch-")
+            .tempdir()
+            .unwrap();
         let root = tmp.path().join("project's files");
         let private = tmp.path().join("user's data");
         fs::create_dir_all(root.join("src")).unwrap();
@@ -111,7 +115,7 @@ fn revocation_and_reapproval_do_not_reactivate_old_shells() {
         &policy,
         fs::read_to_string(&policy)
             .unwrap()
-            .replace("scratch", "ro"),
+            .replace(r#"access = "scratch""#, r#"access = "ro""#),
     )
     .unwrap();
     rejected(

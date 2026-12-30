@@ -73,6 +73,9 @@ pub(super) fn run(
         .arg(tools.bundle.join("bin/cargo"))
         .args(["test", "--offline", "--locked"])
         .args(args);
+    // Inspect the host's descriptors before starting the sandbox. The test
+    // sandbox itself has no access to /dev/fd.
+    isolate_descriptors().context("cannot isolate socket test descriptors")?;
     execute(cmd, cancelled, Duration::from_secs(300))
 }
 
@@ -88,7 +91,6 @@ fn execute(mut cmd: Command, cancelled: &AtomicBool, timeout: Duration) -> Resul
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer);
-    isolate_descriptors()?;
     ensure!(!cancelled.load(Ordering::Acquire), "session ended");
     let mut child = cmd.spawn().context("cannot start sandboxed cargo test")?;
     drop(cmd);
@@ -127,9 +129,12 @@ fn execute(mut cmd: Command, cancelled: &AtomicBool, timeout: Duration) -> Resul
     };
     // SAFETY: child is the leader of a new, still reserved process group.
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    // Close the pipe before waiting so a writer cannot stay blocked on a
+    // full pipe if the enclosing sandbox denied the process-group signal.
+    let result = result.and_then(|()| drain(&mut reader, &mut output));
+    drop(reader);
     let status = child.wait()?;
     result?;
-    drain(&mut reader, &mut output)?;
     let text = format!("cargo test {status}\n{}", String::from_utf8_lossy(&output));
     ensure!(status.success(), "{text}");
     Ok(text)
@@ -177,12 +182,18 @@ mod tests {
         assert!(invoke("exit 0").unwrap_err().to_string().contains("ended"));
         cancelled.store(false, Ordering::Release);
         assert!(
-            invoke("sleep 10")
+            invoke("sleep 2")
                 .unwrap_err()
                 .to_string()
                 .contains("timed out")
         );
-        assert!(invoke("yes").unwrap_err().to_string().contains("exceeds"));
+        let oversized = format!("printf '%{}s' x", MAX_OUTPUT + 1);
+        assert!(
+            invoke(&oversized)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds")
+        );
         let failure = invoke("echo stderr >&2; exit 9").unwrap_err().to_string();
         assert!(failure.contains("stderr") && failure.contains('9'));
         Ok(())

@@ -1,11 +1,11 @@
 //! Stdio MCP bridge running inside the agent sandbox. The host broker checks
 //! every argument and gets approval independently of this client.
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -31,15 +31,37 @@ fn run(socket: &Path, args: &[String]) -> Result<Reply> {
     let mut request = serde_json::to_vec(args)?;
     request.push(b'\n');
     ensure!(request.len() <= REQUEST_LIMIT, "test request exceeds 4 KiB");
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream = UnixStream::connect(socket).context("connecting to test broker")?;
     let deadline = Instant::now() + TIMEOUT;
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    stream.write_all(&request)?;
+    // The broker closes immediately after writing. On macOS, changing socket
+    // options after that can fail even while unread reply bytes remain.
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .context("setting test request timeout")?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .context("setting test response timeout")?;
+    stream.write_all(&request).context("sending test request")?;
+    read_reply(stream, deadline)
+}
+
+fn read_reply(mut stream: impl Read, deadline: Instant) -> Result<Reply> {
     let mut response = Vec::new();
     let mut chunk = [0; 8192];
     loop {
-        stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
-        let n = stream.read(&mut chunk)?;
+        ensure!(Instant::now() < deadline, "test response timed out");
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e).context("reading test response"),
+        };
         ensure!(n > 0, "incomplete test response");
         ensure!(
             response.len() + n <= RESPONSE_LIMIT,
@@ -48,7 +70,7 @@ fn run(socket: &Path, args: &[String]) -> Result<Reply> {
         response.extend_from_slice(&chunk[..n]);
         if chunk[..n].contains(&b'\n') {
             ensure!(response.ends_with(b"\n"), "invalid test response");
-            return Ok(serde_json::from_slice(&response)?);
+            return serde_json::from_slice(&response).context("decoding test response");
         }
     }
 }
@@ -112,7 +134,7 @@ fn respond(socket: &Path, line: &[u8]) -> Option<Value> {
                 _ => return Some(error(id, -32602, "Expected {args?: string[]}")),
             };
             let reply = run(socket, &args.args).unwrap_or_else(|err| Reply {
-                output: format!("capOS test request failed: {err}"),
+                output: format!("capOS test request failed: {err:#}"),
                 error: true,
             });
             json!({"isError": reply.error, "content": [{"type": "text", "text": reply.output}]})
@@ -157,8 +179,40 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     #[test]
+    fn response_deadline_and_size_limit_apply_across_reads() {
+        let deadline = Instant::now() + TIMEOUT;
+        let reply = b"{\"output\":\"ok\",\"error\":false}\n";
+        assert!(read_reply(&reply[..], Instant::now()).is_err());
+        assert!(read_reply(&reply[..reply.len() - 1], deadline).is_err());
+        let padding = vec![b' '; RESPONSE_LIMIT - reply.len()];
+        let frame = || padding.as_slice().chain(&reply[..]);
+        assert_eq!(read_reply(frame(), deadline).unwrap().output, "ok");
+        assert!(read_reply(b" ".as_slice().chain(frame()), deadline).is_err());
+    }
+
+    #[test]
+    fn reads_large_reply_when_broker_closes_after_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let output = "test passed\n".repeat(4096);
+        let response = format!("{}\n", json!({"output": output, "error": false}));
+        let host = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 3];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"[]\n");
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let reply = run(&socket, &[]).unwrap();
+        host.join().unwrap();
+        assert!(!reply.error);
+        assert_eq!(reply.output, output);
+    }
+
+    #[test]
     fn discovery_and_invalid_calls_never_contact_the_broker() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("test.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -198,7 +252,7 @@ mod tests {
 
     #[test]
     fn tool_forwards_argv_and_reports_host_refusal() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("test.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let host = std::thread::spawn(move || {
