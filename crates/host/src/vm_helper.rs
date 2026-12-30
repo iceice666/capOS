@@ -19,7 +19,7 @@ use libloading::{Library, Symbol};
 const ROOT_TAG: &str = "/dev/root";
 /// The tag `guest/init.sh` mounts on `/ctl`.
 pub const CONTROL_TAG: &str = "capos-ctl";
-/// stdin, stdout, stderr and exit status. The guest connects to each once.
+/// stdin, stdout, stderr (window size for a PTY) and exit status.
 pub const PIPE_PORTS: [u32; 4] = [1025, 1026, 1027, 1028];
 /// The vsock port `guest/init.sh` forwards the proxy port to.
 const PROXY_VSOCK_PORT: u32 = 1024;

@@ -21,6 +21,15 @@ struct Snapshot {
 /// forwarding approved changes to the normal filesystem policy.
 pub fn reviewed_workspace(path: &Path, approver: Arc<dyn Approver>) -> Outcome<Arc<dyn Workspace>> {
     let host = DirWorkspace::open(path).map_err(failed)?;
+    reviewed_grant(host, path, approver)
+}
+
+/// Keep the project handle selected by the profile through review and apply.
+pub fn reviewed_grant(
+    host: DirWorkspace,
+    path: &Path,
+    approver: Arc<dyn Approver>,
+) -> Outcome<Arc<dyn Workspace>> {
     let scratch = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()

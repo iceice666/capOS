@@ -44,7 +44,8 @@ use crate::vm_helper::HelperMount;
 mod pipe;
 mod reviewed;
 mod stage;
-pub use reviewed::reviewed_workspace;
+mod terminal;
+pub use reviewed::{reviewed_grant, reviewed_workspace};
 
 /// Most bytes of stdout or of stderr returned to the caller.
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
@@ -88,10 +89,16 @@ impl VmConfig {
     }
 }
 
+enum Console {
+    Capture,
+    Pipe,
+    Terminal,
+}
+
 pub struct VmExecutor {
     config: VmConfig,
     require_success: bool,
-    stdio: bool,
+    console: Console,
     control_mib: Option<u32>,
 }
 
@@ -100,7 +107,7 @@ impl VmExecutor {
         Self {
             config,
             require_success: false,
-            stdio: false,
+            console: Console::Capture,
             control_mib: None,
         }
     }
@@ -113,7 +120,13 @@ impl VmExecutor {
 
     /// Grant the command this process's standard streams.
     pub fn with_stdio(mut self) -> Self {
-        self.stdio = true;
+        self.console = Console::Pipe;
+        self
+    }
+
+    /// Use the foreground terminal exclusively for this VM invocation.
+    pub fn with_terminal(mut self) -> Self {
+        self.console = Console::Terminal;
         self
     }
 
@@ -217,15 +230,18 @@ impl Executor for VmExecutor {
             Some(proxy)
         };
 
-        let mut pipes = if self.stdio {
+        let mut pipes = if !matches!(self.console, Console::Capture) {
             if proxy.is_some()
                 || mounts
                     .iter()
                     .any(|(_, _, mount)| mount.mode == MountMode::Export)
             {
-                return Err(Error::Denied("pipe mode cannot proxy or export".into()));
+                return Err(Error::Denied("streaming cannot proxy or export".into()));
             }
-            Some(pipe::Pipes::bind(scratch.path()).map_err(|e| failed("pipe setup", &e))?)
+            Some(
+                pipe::Pipes::bind(scratch.path(), matches!(self.console, Console::Terminal))
+                    .map_err(|e| failed("pipe setup", &e))?,
+            )
         } else {
             None
         };

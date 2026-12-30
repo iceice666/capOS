@@ -18,10 +18,15 @@ use capos::manifest::Manifest;
 use capos::runtime;
 
 mod npm;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+mod profile;
 
 #[derive(Parser)]
 #[command(about = "Runs a program whose only way out is the handlers it is given")]
 struct Cli {
+    /// Private catalog and approval directory (default ~/.config/capos).
+    #[arg(long, global = true)]
+    config_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -61,10 +66,43 @@ enum Command {
         #[arg(long)]
         control_mib: Option<u32>,
     },
+    /// Preview all requested tools and the fingerprint to approve.
+    Plan {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        app: Option<String>,
+        #[arg(last = true, requires = "app")]
+        argv: Vec<String>,
+    },
+    /// Authorize the exact configuration displayed by plan.
+    Approve {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        fingerprint: String,
+    },
+    /// Print the private PATH directory for an approved project.
+    Activate {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Invalidate the project's approval and existing wrappers.
+    Revoke {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
     /// Fetch locked dependencies from one HTTPS registry, then build in a fresh offline VM.
     NpmBuild(npm::Options),
     /// Run a Linux command offline in a fresh microVM, starting in /work.
     Exec {
+        /// Run an approved project app with its catalog entry and workspace.
+        #[arg(long, conflicts_with_all = ["workspaces", "scratch", "review", "pipe", "tty"])]
+        app: Option<String>,
+        #[arg(long, requires = "app")]
+        project: Option<PathBuf>,
+        #[arg(long, hide = true, requires = "app")]
+        profile: Option<String>,
         /// Mount a directory read-only at /work/NAME. No implicit mounts.
         #[arg(long = "workspace", value_name = "NAME=PATH")]
         workspaces: Vec<String>,
@@ -76,11 +114,10 @@ enum Command {
         /// Allow changes to one snapshot after successful execution and terminal review.
         #[arg(long, value_name = "NAME=PATH")]
         review: Option<String>,
-        /// Stream stdin, stdout and stderr directly. Requires non-terminal stdin.
-        #[arg(long, conflicts_with = "review")]
-        pipe: bool,
+        #[command(flatten)]
+        streams: Streams,
         /// Command and arguments inside the guest.
-        #[arg(last = true, required = true, value_name = "COMMAND")]
+        #[arg(last = true, required_unless_present = "app", value_name = "COMMAND")]
         argv: Vec<String>,
     },
     /// Runs a component with the handlers named on the command line.
@@ -122,6 +159,16 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Approve::Ask)]
         approve: Approve,
     },
+}
+
+#[derive(clap::Args, Default)]
+struct Streams {
+    /// Stream stdin, stdout and stderr directly. Requires non-terminal stdin.
+    #[arg(long, conflicts_with = "review")]
+    pipe: bool,
+    /// Run on a guest terminal. Ctrl-C goes to the guest, Ctrl-] stops the VM.
+    #[arg(short = 't', long, conflicts_with_all = ["pipe", "review"])]
+    tty: bool,
 }
 
 #[derive(clap::Args)]
@@ -218,15 +265,54 @@ fn real_main() -> Result<ExitCode> {
         }
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::VmHelper { .. } => unreachable!("handled above"),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Plan { project, app, argv } => {
+            profile::Profile::load(cli.config_dir, project)?.plan(app, &argv)
+        }
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Approve {
+            project,
+            fingerprint,
+        } => profile::Profile::load(cli.config_dir, project)?.approve(&fingerprint),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Activate { project } => {
+            profile::Profile::load(cli.config_dir, project)?.activate()
+        }
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Revoke { project } => profile::revoke(cli.config_dir, project),
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+        Command::Plan { .. }
+        | Command::Approve { .. }
+        | Command::Activate { .. }
+        | Command::Revoke { .. } => bail!("profiles require Linux or Apple Silicon"),
         Command::NpmBuild(options) => npm::build(options),
         Command::Exec {
+            app,
+            project,
+            profile,
             workspaces,
             scratch,
-            pipe,
+            streams,
             limits,
             review,
             argv,
         } => {
+            if let Some(name) = app {
+                #[cfg(any(
+                    target_os = "linux",
+                    all(target_os = "macos", target_arch = "aarch64")
+                ))]
+                return profile::Profile::load(
+                    cli.config_dir,
+                    project.unwrap_or_else(|| ".".into()),
+                )?
+                .run(&name, profile, argv, limits);
+                #[cfg(not(any(
+                    target_os = "linux",
+                    all(target_os = "macos", target_arch = "aarch64")
+                )))]
+                bail!("app {name} requires Linux or Apple Silicon");
+            }
             let mut grants = HandlerSet::new();
             let inputs = workspaces
                 .iter()
@@ -270,7 +356,7 @@ fn real_main() -> Result<ExitCode> {
                 )))]
                 bail!("cannot review {spec} without microVM support");
             }
-            let executor = vm_executor(Some(limits), pipe)?;
+            let executor = vm_executor(Some(limits), streams)?;
             execute_vm(executor.as_ref(), &argv, grants)
         }
         Command::Run {
@@ -507,7 +593,7 @@ fn build_handlers(
     }
 
     for name in vms {
-        let mut handler = vm_executor(None, false)?;
+        let mut handler = vm_executor(None, Streams::default())?;
         if hold.iter().any(|held| held == name) {
             handler = Held::wrap(handler, approver.clone(), outbox.clone());
         }
@@ -528,7 +614,10 @@ fn build_handlers(
 }
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-fn vm_executor(limits: Option<Limits>, pipe: bool) -> Result<Arc<dyn capos::handlers::Executor>> {
+fn vm_executor(
+    limits: Option<Limits>,
+    streams: Streams,
+) -> Result<Arc<dyn capos::handlers::Executor>> {
     use capos::handlers::vm::{VmConfig, VmExecutor};
     let helper = std::env::current_exe().context("cannot find this program's own path")?;
     let mut config = VmConfig::from_env(helper).map_err(|e| anyhow!("--vm: {e}"))?;
@@ -541,7 +630,9 @@ fn vm_executor(limits: Option<Limits>, pipe: bool) -> Result<Arc<dyn capos::hand
         let mut vm = VmExecutor::new(config)
             .export_on_success()
             .with_control_limit(limits.control_mib);
-        if pipe {
+        if streams.tty {
+            vm = vm.with_terminal();
+        } else if streams.pipe {
             use std::io::IsTerminal;
             if std::io::stdin().is_terminal() {
                 bail!("--pipe requires redirected stdin (use </dev/null for no input)");
@@ -554,7 +645,7 @@ fn vm_executor(limits: Option<Limits>, pipe: bool) -> Result<Arc<dyn capos::hand
 }
 
 #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
-fn vm_executor(_: Option<Limits>, _: bool) -> Result<Arc<dyn capos::handlers::Executor>> {
+fn vm_executor(_: Option<Limits>, _: Streams) -> Result<Arc<dyn capos::handlers::Executor>> {
     bail!("--vm: the microVM executor is available on Linux and Apple Silicon macOS")
 }
 

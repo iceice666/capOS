@@ -1199,3 +1199,194 @@ fn pipe_stops_if_the_downstream_reader_disconnects() {
         "{output:?}"
     );
 }
+
+mod tty {
+    use super::*;
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::process::{Child, Command};
+    use std::ptr::null_mut;
+    use std::time::Instant;
+
+    struct Session {
+        master: File,
+        slave: File,
+        saved: libc::termios,
+        child: Child,
+    }
+
+    fn attributes(file: &File) -> libc::termios {
+        // SAFETY: tcgetattr fills the provided termios for an open descriptor.
+        unsafe {
+            let mut attrs = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(file.as_raw_fd(), &mut attrs), 0);
+            attrs
+        }
+    }
+
+    impl Session {
+        fn new(script: &str, timeout: &str) -> Self {
+            Self::start(script, timeout, None)
+        }
+
+        fn start(script: &str, timeout: &str, scratch: Option<&Path>) -> Self {
+            let (mut master, mut slave) = (-1, -1);
+            let mut size = libc::winsize {
+                ws_row: 31,
+                ws_col: 93,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: openpty returns two distinct owned descriptors on success.
+            let (master, slave) = unsafe {
+                assert_eq!(
+                    libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), &mut size),
+                    0
+                );
+                (File::from_raw_fd(master), File::from_raw_fd(slave))
+            };
+            let saved = attributes(&slave);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_capos"));
+            command.args(["exec", "--tty", "--timeout", timeout]);
+            if let Some(path) = scratch {
+                command
+                    .arg("--scratch")
+                    .arg(format!("src={}", path.display()));
+            }
+            let child = command
+                .args(["--", "sh", "-ec", script])
+                .stdin(slave.try_clone().unwrap())
+                .stdout(slave.try_clone().unwrap())
+                .stderr(slave.try_clone().unwrap())
+                .spawn()
+                .unwrap();
+            Self {
+                master,
+                slave,
+                saved,
+                child,
+            }
+        }
+
+        fn expect(&mut self, expected: &str) {
+            let mut output = Vec::new();
+            let until = Instant::now() + Duration::from_secs(12);
+            while !String::from_utf8_lossy(&output).contains(expected) {
+                let mut poll = libc::pollfd {
+                    fd: self.master.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: poll borrows one valid descriptor entry.
+                let ready = unsafe { libc::poll(&mut poll, 1, 100) };
+                if ready > 0 {
+                    let mut buf = [0; 512];
+                    let n = self.master.read(&mut buf).unwrap();
+                    output.extend_from_slice(&buf[..n]);
+                } else {
+                    assert!(
+                        self.child.try_wait().unwrap().is_none() && Instant::now() < until,
+                        "waiting for {expected}: {}",
+                        String::from_utf8_lossy(&output)
+                    );
+                }
+            }
+        }
+
+        fn finish(mut self, code: i32) {
+            // Leave the PTY output unread. Restoration must not wait for a drain.
+            let until = Instant::now() + Duration::from_secs(8);
+            while self.child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < until, "terminal did not close");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(self.child.wait().unwrap().code(), Some(code));
+            let attrs = attributes(&self.slave);
+            assert_eq!(attrs.c_lflag, self.saved.c_lflag);
+            assert_eq!(attrs.c_iflag, self.saved.c_iflag);
+            assert_eq!(attrs.c_oflag, self.saved.c_oflag);
+            assert_eq!(attrs.c_cflag, self.saved.c_cflag);
+            assert_eq!(attrs.c_cc, self.saved.c_cc);
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn guest_receives_resize_and_ctrl_c_and_the_host_recovers() {
+        let Some(_) = executor() else { return };
+        let mut s = Session::new(
+            r#"
+            test -t 0 && test -t 1 && test -t 2 || exit 1
+            test "$(stty size)" = "31 93"
+            echo ready
+            read -r text
+            test "$text" = hello
+            until test "$(stty size)" = "25 80"; do sleep 0.05; done
+            echo resized
+            exec sleep 90
+        "#,
+            "20",
+        );
+        s.expect("ready");
+        let size = libc::winsize {
+            ws_row: 25,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCSWINSZ reads the supplied winsize from a live pointer.
+        assert_eq!(
+            unsafe { libc::ioctl(s.master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+            0
+        );
+        s.master.write_all(b"hello\r").unwrap();
+        s.expect("resized");
+        s.master.write_all(&[3]).unwrap();
+        s.finish(130);
+    }
+
+    #[test]
+    fn interactive_shell_discards_scratch_changes_on_ctrl_d() {
+        let Some(_) = executor() else { return };
+        let (_temp, path) = tree();
+        let mut s = Session::start(
+            "cd src; export PS1=capos-ready; exec bash --noprofile --norc -i",
+            "20",
+            Some(&path),
+        );
+        s.expect("capos-ready");
+        s.master
+            .write_all(b"echo changed > notes.txt; cat notes.txt; pwd\r")
+            .unwrap();
+        s.expect("/work/src");
+        s.master.write_all(&[4]).unwrap();
+        s.finish(0);
+        assert_eq!(
+            std::fs::read_to_string(path.join("notes.txt")).unwrap(),
+            "hello\n"
+        );
+    }
+
+    #[test]
+    fn normal_exit_escape_timeout_and_sigterm_restore_the_host_terminal() {
+        let Some(_) = executor() else { return };
+        Session::new("exit 42", "10").finish(42);
+        let mut s = Session::new("echo ready; sleep 90", "10");
+        s.expect("ready");
+        s.master.write_all(&[0x1d]).unwrap();
+        s.finish(2);
+        Session::new("sleep 90", "2").finish(2);
+        let mut s = Session::new("echo ready; sleep 90", "10");
+        s.expect("ready");
+        // SAFETY: this is our live test child.
+        assert_eq!(unsafe { libc::kill(s.child.id() as _, libc::SIGTERM) }, 0);
+        s.finish(2);
+    }
+}

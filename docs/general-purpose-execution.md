@@ -1,6 +1,6 @@
 # capOS 作為通用執行環境
 
-研究提案 · 2026-12-30 · 已實作離線 `exec`、暫存工作區、單一工作區的審閱回寫、離線 Cargo 建置和兩階段 npm 建置。下文的 `--app`、`plan`、設定檔及 session 仍是提案。
+研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的審閱回寫、離線 Cargo 建置和兩階段 npm 建置。離線 app 授權與啟用已可使用，持久 session 仍是提案。
 
 ## 離線執行
 
@@ -19,6 +19,25 @@ target/capos exec --workspace src=crates/script/src -- sed -n 1,5p src/lib.rs
 target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-rustfmt" target/debug/capos exec \
   --workspace src=crates/script/src -- rustfmt --edition 2024 --check src/lib.rs
 ```
+
+### 互動式終端
+
+在終端機執行以下指令可開啟 Linux Bash。第二個例子將指定目錄掛到 `/work/src`，可在 shell 中執行 `cd src` 編輯暫存副本。離開 VM 時丟棄修改。已經建置過舊映像的 Apple Silicon 使用者須先重跑 `nix develop -c just macos`。
+
+```sh
+target/capos exec --tty -- bash -i
+target/capos exec -t --scratch src=./sample --timeout 300 -- bash -i
+```
+
+`--tty` 需要 stdin 和 stdout 都接到終端機。VM 內的程式取得 Linux PTY，stdout 和 stderr 合併，終端大小跟隨主機視窗。無法取得非零尺寸時預設 24 行、80 欄。guest 使用固定的 `TERM=xterm-256color`。整次執行仍受 `--timeout` 限制，預設 600 秒，鍵盤活動不會延長期限。
+
+| 按鍵 | 作用 |
+| --- | --- |
+| Ctrl-C | 交給 guest PTY，通常中斷前景程式 |
+| Ctrl-D | 交給 guest PTY，在 Bash 空白命令列通常會退出 |
+| Ctrl-] | 由 host 攔截，停止本次 VM，CLI 回傳 2 |
+
+主機在互動期間使用 raw mode，正常退出、逾時或收到 SIGTERM 後還原終端設定。SIGKILL 等無法攔截的情況不保證還原。終端所顯示的文字和控制序列來自 guest，請勿將其中的提示當成 capOS 授權請求。互動模式不開放網路，不能搭配 `--pipe` 或 `--review`。如需分開 stdout 和 stderr，請使用下方的管線模式。
 
 ### 非互動管線
 
@@ -122,14 +141,31 @@ CLI 保留 guest 的非零退出碼。guest 成功但匯出遭拒、部分採納
 | VM 讀到有效 exit 檔後就走 export，包含非零退出。逾時會終止 helper 並提前返回。拒絕項目另存於 refused | 新入口須獨立回報程式結果、匯出結果和基礎設施錯誤。避免改變既有 Wasm 子呼叫語意 |
 | [helper](../crates/host/src/vm_helper.rs) 設 HOME=/root，rootfs 唯讀。[init](../guest/init.sh) 從 /work 啟動，輸出先落在 /ctl。host 每個輸出只讀 4 MiB 並有損轉成 UTF-8 | 先提供可寫且用後即棄的 HOME、TMPDIR 和明確 cwd。4 MiB 是讀回上限，仍需限制 host 暫存空間。管線需要原始 bytes 和明確截斷訊號 |
 
-## 先解決授權，再做自動啟動
+## 專案工具與授權
 
-把設定分成三個角色。使用者擁有的 catalog 決定 app 身分、Linux rootfs、固定入口、允許的參數模式、最高權限、憑證來源及可信的 host runtime。專案只引用 app 和請求資源。這次呼叫可再收窄。沒有專案檔時可由使用者直接提供請求，未提出的資源預設不給，沒有額外 session 限制時保留前兩層的結果。
+使用者在可信環境維護 `~/.config/capos/catalog.toml`，目錄須由本人擁有且權限為 700。也可用全域選項 `--config-dir /absolute/path` 指定私人目錄。catalog、capos 本身、helper、動態函式庫和映像須放在專案之外。請使用自己管理的可信安裝與固定映像，避免從待執行的專案載入 runtime。
 
-範例假設使用者已註冊 fmt，固定執行包含 rustfmt 的 Linux image 中的 /bin/rustfmt。專案僅請求一棵子樹。
+以下使用 Apple Silicon 的範例路徑。先在可信的 capOS checkout 執行 `nix develop -c just macos-rustfmt`。將範例中的路徑替換成實際絕對路徑。helper、libkrun 的位置見 `target/with-vm`。下文的 `capos` 指 `target/debug/capos`。
 
 ```toml
-# capos.toml，提議格式
+# ~/.config/capos/catalog.toml
+helper = "/opt/capos/target/macos-helper"
+libkrun = "/opt/capos/target/macos-libs/libkrun.1.dylib"
+
+[apps.fmt]
+command = "project-fmt"
+rootfs = "/opt/capos/target/guest-rootfs-rustfmt"
+entry = "/bin/rustfmt"
+workspace = "src"
+access = "review"
+arguments = "paths"
+environment = ["LANG"]
+```
+
+專案只能引用工具，不能指派 host runtime。每個 app 掛載一個專案根目錄下的直接子目錄，拒絕符號連結。該目錄也是 guest 的工作目錄。以下範例將 `main.rs` 解讀為 host 專案的 `src/main.rs`。
+
+```toml
+# 專案的 capos.toml
 [apps.fmt]
 cwd = "src"
 environment = ["LANG"]
@@ -138,18 +174,29 @@ environment = ["LANG"]
 src = "review"
 ```
 
-```console
-$ capos plan --app fmt -- main.rs
-native  fmt  /bin/rustfmt main.rs  ephemeral
-cwd     /work/src
-input   ./src -> /work/src  snapshot
-export  review on success  host approval required
-env     LANG
-network none
-$ capos exec --app fmt -- main.rs
+`access` 上限由低到高是 `ro`、`scratch`、`review`。審閱回寫仍需另外在終端核准。參數模式 `none`（預設）拒絕所有參數，`paths` 僅允許不以短橫線開頭且不含上層目錄的相對路徑，`any` 逐項轉送任意參數。參數檢查不限制工具在 VM 中啟動子程序。環境變數目前只支援雙方明列的 `LANG`。工具名稱、命令名稱及目錄名稱須以小寫英文字母開頭，最多 64 個字元，另可使用數字、點、底線與短橫線。
+
+### 手動啟用
+
+對不信任的 repo，從可信 shell 明確指定 `--project`，不要執行該 repo 的 `.envrc` 或 flake。先檢查計畫列出的所有 app、路徑和權限。即使提供 `--app` 驗證參數，核准範圍仍包含整份專案請求。請使用已核對的 fingerprint，不要自動核准新計畫。
+
+```sh
+capos plan --project ./sample --app fmt -- main.rs
+capos approve --project ./sample --fingerprint "$REVIEWED_FINGERPRINT"
+capos exec --project ./sample --app fmt -- main.rs
 ```
 
-計畫另應列出 image 身分、實際 host 路徑、資源上限與拒絕原因。隱藏敏感參數、環境值和授權標頭。每次 exec 都重新解析並執行相同檢查，plan 的文字輸出無授權效力。
+在可信專案目錄中，也能用下列指令使用 wrapper。若 PATH 中已有同名命令，請在 catalog 調整 `command` 再重新核准。
+
+```sh
+bin="$(capos activate)" && PATH="$bin:$PATH"
+project-fmt main.rs
+capos revoke
+```
+
+`activate` 只將私人 wrapper 目錄印到 stdout。wrapper 綁定核准時的專案路徑和目錄身分、工作區身分、兩份設定內容、CLI、helper、libkrun、映像與入口。每次執行都重新檢查。離開專案樹、替換工作區、更新 policy 或撤銷後，舊 wrapper 會拒絕啟動。重新核准會發出新識別碼，舊 shell 的 wrapper 不會重新生效。撤銷不會中止執行中的 VM。映像與 runtime 採用解析後的路徑和檔案系統身分比對，沒有逐檔驗證整棵映像的內容。請將它們視為可信且不可變的相依項。
+
+此版 app 固定離線，不能另外傳入工作區、管線、互動式終端或網路授權。可用 `exec` 的資源選項進一步縮小預設上限。下表保留後續設計方向。
 
 | 維度 | 合併規則 |
 | --- | --- |
@@ -185,11 +232,11 @@ $ capos exec --app fmt -- main.rs
 
 [Cargo 會執行 build.rs](https://doc.rust-lang.org/cargo/reference/build-scripts.html)，[npm ci 的 ignore-scripts](https://docs.npmjs.com/cli/v11/commands/npm-ci/#ignore-scripts) 可限制安裝期腳本，但明確執行 npm run 仍會跑指定腳本。可先測受限連網下載，再用全新離線 VM 執行建置。下載結果視為不可信輸入，第二階段不得繼承第一階段的憑證或連線。正式支援 AI CLI 前，分別測試登入、串流回應、重連與協定需求。現有 HTTP handler 會移除 Upgrade 標頭，不能假設 WebSocket 已可用。
 
-### direnv
+### direnv 與 Home Manager
 
-[direnv 2.38.1 發行紀錄](https://direnv.net/CHANGELOG.html) 列出 require_allowed，且 [stdlib 實作](https://github.com/direnv/direnv/blob/master/stdlib.sh) 已呼叫 watch_file。整合時做函式存在性檢查，缺少就拒絕自動啟用。把 use_capos 放在使用者管理的 lib，先 require_allowed，再以可信絕對路徑呼叫 capos activate，stdout 只輸出供 [PATH_add](https://direnv.net/man/direnv-stdlib.1.html) 使用的路徑。
+把可信的 capos 執行檔連結至 `~/.local/bin/capos`，並將 [capos.sh](../integrations/direnv/capos.sh) 安裝到使用者的 `~/.config/direnv/lib/capos.sh`。也可以在 Home Manager 的 `imports` 加入 `(import /path/to/capOS/integrations/home-manager.nix { caposBin = "/opt/capos/target/debug/capos"; })`。私人 catalog 和核准紀錄由使用者管理。
 
-profile 綁定專案實體目錄身分、核准的設定內容、使用者 policy 版本、image 與入口。核准和啟動使用同一份已讀取的設定內容。wrapper 存在使用者私有、排除於 workspace 和匯出範圍的目錄，只接受使用者允許的指令名稱，參數逐項轉送。舊 shell 仍可能持有 PATH，因此每次 exec 都重驗。direnv 的核准與 capOS 的授權分開。對不信任的 repo，從可信 shell 明確指定專案，不載入其 .envrc 或 flake hook。
+在可信專案的 `.envrc` 加入 `use capos`。先完成 capOS 的 plan 和 approve，再依 direnv 的提示分別核准 `.envrc` 與 `capos.toml`。整合使用 [require_allowed](https://direnv.net/man/direnv-stdlib.1.html) 追蹤相對路徑 `capos.toml`，缺少該函式時拒絕自動啟用。direnv 核准不會代替 capOS 授權。Nix 開發環境提供 direnv，Apple Silicon 可執行 `nix develop -c just macos-profile`，在獨立 HOME 測試完整流程。
 
 ### Apple Silicon 實測與第一階段整合
 

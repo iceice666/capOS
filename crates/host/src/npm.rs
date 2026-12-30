@@ -82,7 +82,7 @@ fn manifests(project: &DirWorkspace, target: &Path) -> Result<()> {
 
 pub fn build(options: Options) -> Result<ExitCode> {
     let registry = destination(&options)?;
-    let executor = vm_executor(Some(options.limits), false)?;
+    let executor = vm_executor(Some(options.limits), super::Streams::default())?;
     let project = Arc::new(DirWorkspace::open(&options.project)?);
     let temp = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))

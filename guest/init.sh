@@ -75,12 +75,38 @@ if [ -f /ctl/pipe ]; then
     input=$!
     socat -u STDIN VSOCK-CONNECT:2:1026 < /tmp/out &
     output=$!
-    socat -u STDIN VSOCK-CONNECT:2:1027 < /tmp/err &
-    errors=$!
-    /bin/sh /ctl/run.sh < /tmp/in > /tmp/out 2> /tmp/err
-    status=$?
+    if [ -f /ctl/tty ]; then
+        # A PTY combines stdout and stderr. Port 1027 now carries sizes
+        # from the host, including the initial size before exec.
+        mkfifo /tmp/window || exit 125
+        socat -u VSOCK-CONNECT:2:1027 STDOUT > /tmp/window &
+        resize=$!
+        export TERM=xterm-256color SHELL=/bin/sh
+        /capos-pty -qef -E always -c '
+            exec 3</tmp/window
+            read -r rows cols <&3 || exit 125
+            stty rows "$rows" cols "$cols" || exit 125
+            device=$(tty) || exit 125
+            (
+                trap "" INT QUIT TSTP TTOU
+                while read -r rows cols; do
+                    stty -F "$device" rows "$rows" cols "$cols" || break
+                done
+            ) <&3 >/dev/null 2>&1 &
+            exec 3<&-
+            exec /bin/sh /ctl/run.sh
+        ' /dev/null < /tmp/in > /tmp/out
+        status=$?
+        kill "$resize" 2>/dev/null || :
+    else
+        socat -u STDIN VSOCK-CONNECT:2:1027 < /tmp/err &
+        errors=$!
+        /bin/sh /ctl/run.sh < /tmp/in > /tmp/out 2> /tmp/err
+        status=$?
+        wait "$errors" || exit 125
+    fi
     kill "$input" 2>/dev/null || :
-    wait "$output" && wait "$errors" || exit 125
+    wait "$output" || exit 125
     # Keep the VM alive until the host has drained both output streams.
     echo "$status" | socat -t 60 - VSOCK-CONNECT:2:1028
     exit "$status"

@@ -68,3 +68,8 @@ macos-cargo: macos
 macos-npm: macos
     nix build .#guest-rootfs-npm --out-link target/guest-rootfs-npm
     target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-npm" cargo test -p capos --test npm -- --ignored --nocapture --test-threads=1
+
+# Exercise catalog approval and direnv without changing the user's HOME.
+[macos]
+macos-profile: macos
+    target/with-vm bash probes/check-profile.sh

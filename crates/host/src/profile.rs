@@ -1,0 +1,495 @@
+//! Offline project profiles. Only the private catalog supplies host paths.
+//! Activation installs no authority in PATH: every invocation resolves again.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{IsTerminal, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, ensure};
+use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt as _};
+use capos::handlers::fs::{DirWorkspace, ReadOnly};
+use capos::handlers::hold::AskOnTerminal;
+use capos::handlers::vm::{VmConfig, VmExecutor, reviewed_grant};
+use capos::handlers::{Handler, Workspace};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use super::{Limits, execute_vm};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    helper: PathBuf,
+    libkrun: PathBuf,
+    apps: BTreeMap<String, Tool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tool {
+    command: String,
+    rootfs: PathBuf,
+    entry: String,
+    workspace: String,
+    access: Mode,
+    #[serde(default)]
+    arguments: Arguments,
+    #[serde(default)]
+    environment: Vec<String>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+enum Arguments {
+    #[default]
+    None,
+    Paths,
+    Any,
+}
+
+#[derive(Deserialize, Debug, Copy, Clone, PartialEq, PartialOrd)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Ro,
+    Scratch,
+    Review,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    apps: BTreeMap<String, Request>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    cwd: String,
+    workspace: BTreeMap<String, Mode>,
+    #[serde(default)]
+    environment: Vec<String>,
+}
+
+struct App {
+    tool: Tool,
+    mode: Mode,
+    grant: DirWorkspace,
+    lang: bool,
+}
+
+pub struct Profile {
+    config: PathBuf,
+    root: PathBuf,
+    cli: PathBuf,
+    helper: PathBuf,
+    libkrun: PathBuf,
+    apps: BTreeMap<String, App>,
+    fingerprint: String,
+}
+
+fn name(value: &str) -> bool {
+    value.len() <= 64
+        && value.starts_with(|c: char| c.is_ascii_lowercase())
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_.".contains(&c))
+}
+
+fn text(path: &Path) -> Result<&str> {
+    let s = path.to_str().context("profile paths must be UTF-8")?;
+    ensure!(!s.chars().any(char::is_control), "invalid profile path");
+    Ok(s)
+}
+
+fn config_path(config: Option<PathBuf>, root: &Path) -> Result<PathBuf> {
+    let path = match config {
+        Some(path) => path,
+        None => {
+            PathBuf::from(std::env::var_os("HOME").context("missing HOME")?).join(".config/capos")
+        }
+    };
+    ensure!(path.is_absolute(), "config directory must be absolute");
+    let path = path
+        .canonicalize()
+        .context("cannot open private capOS directory")?;
+    let meta = path.metadata()?;
+    // SAFETY: geteuid takes no arguments.
+    ensure!(
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        "config directory must belong to you and be private (chmod 700)"
+    );
+    ensure!(
+        !path.starts_with(root) && !root.starts_with(&path),
+        "config directory and project must be separate"
+    );
+    ensure!(
+        !text(&path)?.contains(':'),
+        "config directory cannot contain ':'"
+    );
+    Ok(path)
+}
+
+fn read_config(dir: &Dir, file: &str) -> Result<String> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    ensure!(
+        dir.symlink_metadata(file)?.is_file(),
+        "{file} must be a regular file"
+    );
+    let f = dir.open_with(file, &options)?;
+    ensure!(f.metadata()?.is_file(), "invalid {file}");
+    let mut data = String::new();
+    f.take(1024 * 1024 + 1).read_to_string(&mut data)?;
+    ensure!(data.len() <= 1024 * 1024, "{file} exceeds 1 MiB");
+    Ok(data)
+}
+
+fn field(hash: &mut Sha256, value: &str) {
+    hash.update((value.len() as u64).to_be_bytes());
+    hash.update(value.as_bytes());
+}
+
+fn identity(hash: &mut Sha256, meta: &fs::Metadata) {
+    hash.update(meta.dev().to_be_bytes());
+    hash.update(meta.ino().to_be_bytes());
+}
+
+fn trusted(hash: &mut Sha256, root: &Path, path: &Path, directory: bool) -> Result<PathBuf> {
+    ensure!(path.is_absolute(), "catalog paths must be absolute");
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", path.display()))?;
+    ensure!(
+        !path.starts_with(root),
+        "runtime and images must be outside the project"
+    );
+    let meta = path.metadata()?;
+    ensure!(
+        if directory {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        },
+        "invalid runtime path"
+    );
+    field(hash, text(&path)?);
+    identity(hash, &meta);
+    hash.update(meta.ctime().to_be_bytes());
+    hash.update(meta.ctime_nsec().to_be_bytes());
+    Ok(path)
+}
+
+fn active(config: &Path, root: &Path) -> PathBuf {
+    config.join(format!(
+        "approved-{:x}",
+        Sha256::digest(root.as_os_str().as_encoded_bytes())
+    ))
+}
+
+pub fn revoke(config: Option<PathBuf>, project: PathBuf) -> Result<ExitCode> {
+    let root = project.canonicalize()?;
+    let config = config_path(config, &root)?;
+    fs::remove_file(active(&config, &root)).context("no approval to revoke")?;
+    Ok(ExitCode::SUCCESS)
+}
+
+impl Profile {
+    pub fn load(config: Option<PathBuf>, project: PathBuf) -> Result<Self> {
+        let root = project.canonicalize()?;
+        let config = config_path(config, &root)?;
+        let directory = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+        let policy = read_config(
+            &Dir::open_ambient_dir(&config, cap_std::ambient_authority())?,
+            "catalog.toml",
+        )
+        .context("cannot read catalog.toml")?;
+        let data = read_config(&directory, "capos.toml").context("cannot read capos.toml")?;
+        let mut catalog: Catalog =
+            toml::from_str(&policy).map_err(|e| anyhow!("catalog.toml: {}", e.message()))?;
+        let project: Project =
+            toml::from_str(&data).map_err(|e| anyhow!("capos.toml: {}", e.message()))?;
+        ensure!(!project.apps.is_empty(), "no apps requested");
+
+        let mut hash = Sha256::new();
+        for part in [
+            "capos-profile-v1",
+            text(&config)?,
+            text(&root)?,
+            &policy,
+            &data,
+        ] {
+            field(&mut hash, part);
+        }
+        identity(
+            &mut hash,
+            &directory.try_clone()?.into_std_file().metadata()?,
+        );
+        let cli = trusted(&mut hash, &root, &std::env::current_exe()?, false)?;
+        let helper = trusted(&mut hash, &root, &catalog.helper, false)?;
+        let libkrun = trusted(&mut hash, &root, &catalog.libkrun, false)?;
+        let mut apps = BTreeMap::new();
+        let mut commands = BTreeSet::new();
+        for (id, request) in project.apps {
+            ensure!(name(&id), "invalid project app name");
+            let mut tool = catalog
+                .apps
+                .remove(&id)
+                .with_context(|| format!("{id} is not in catalog"))?;
+            ensure!(
+                name(&tool.command)
+                    && tool.command != "capos"
+                    && commands.insert(tool.command.clone()),
+                "{id}: invalid or duplicate command"
+            );
+            ensure!(
+                tool.entry.strip_prefix("/bin/").is_some_and(name),
+                "{id}: expected /bin/PROGRAM"
+            );
+            tool.rootfs = trusted(&mut hash, &root, &tool.rootfs, true)?;
+            ensure!(
+                !root.starts_with(&tool.rootfs) && !config.starts_with(&tool.rootfs),
+                "{id}: image must not contain the project or private configuration"
+            );
+            let entry = trusted(&mut hash, &root, &tool.rootfs.join(&tool.entry[1..]), false)?;
+            ensure!(
+                entry.metadata()?.mode() & 0o111 != 0,
+                "{id}: image entry is not executable"
+            );
+            ensure!(
+                name(&tool.workspace)
+                    && request.cwd == tool.workspace
+                    && request.workspace.len() == 1,
+                "{id}: only the catalog workspace may be requested as cwd"
+            );
+            let mode = *request
+                .workspace
+                .get(&tool.workspace)
+                .context("workspace not granted")?;
+            ensure!(
+                mode <= tool.access,
+                "{id}: workspace exceeds catalog access"
+            );
+            ensure!(
+                request
+                    .environment
+                    .iter()
+                    .all(|key| key == "LANG" && tool.environment.contains(key)),
+                "{id}: environment not granted"
+            );
+            let grant = DirWorkspace::project_child(&directory, &root, &tool.workspace)
+                .with_context(|| {
+                    format!("{id}: workspace must be a direct, non-symlink directory")
+                })?;
+            identity(&mut hash, &File::from(grant.mount()?.dir).metadata()?);
+            apps.insert(
+                id,
+                App {
+                    tool,
+                    mode,
+                    grant,
+                    lang: !request.environment.is_empty(),
+                },
+            );
+        }
+        let fingerprint = format!("{:x}", hash.finalize());
+        Ok(Self {
+            config,
+            root,
+            cli,
+            helper,
+            libkrun,
+            apps,
+            fingerprint,
+        })
+    }
+
+    fn app(&self, name: &str, args: &[String]) -> Result<&App> {
+        let app = self
+            .apps
+            .get(name)
+            .context("app not requested by this project")?;
+        let permitted = match app.tool.arguments {
+            Arguments::None => args.is_empty(),
+            Arguments::Any => true,
+            Arguments::Paths => args.iter().all(|arg| {
+                !arg.starts_with('-')
+                    && !arg.is_empty()
+                    && Path::new(arg)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+            }),
+        };
+        ensure!(permitted, "arguments outside catalog policy");
+        Ok(app)
+    }
+
+    pub fn plan(&self, name: Option<String>, args: &[String]) -> Result<ExitCode> {
+        if let Some(name) = name {
+            self.app(&name, args)?;
+        }
+        println!(
+            "project {:?}\nhelper {:?}\nlibkrun {:?}",
+            self.root, self.helper, self.libkrun
+        );
+        println!("offline | 2 CPUs | 4096 MiB | 600 s | 512 MiB control limit");
+        for (id, app) in &self.apps {
+            let tool = &app.tool;
+            println!(
+                "{id} as {}  {}  image {:?}  arguments {:?}",
+                tool.command, tool.entry, tool.rootfs, tool.arguments
+            );
+            println!(
+                "  {:?} -> /work/{} (cwd)  {}  environment {}",
+                self.root.join(&tool.workspace),
+                tool.workspace,
+                match app.mode {
+                    Mode::Ro => "read-only",
+                    Mode::Scratch => "scratch, discard changes",
+                    Mode::Review => "snapshot, review after success, approval required",
+                },
+                if app.lang { "LANG" } else { "none" }
+            );
+        }
+        println!("fingerprint {}", self.fingerprint);
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn approval(&self) -> Result<String> {
+        let token = fs::read_to_string(active(&self.config, &self.root))
+            .context("project is not approved")?;
+        ensure!(
+            token.starts_with(&format!("{}-", self.fingerprint)) && name_token(&token),
+            "approval is stale, inspect the new plan"
+        );
+        Ok(token)
+    }
+
+    pub fn approve(&self, fingerprint: &str) -> Result<ExitCode> {
+        ensure!(
+            fingerprint == self.fingerprint,
+            "project or policy changed since plan"
+        );
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|e| anyhow!("{e}"))?;
+        let token = format!("{}-{:032x}", fingerprint, u128::from_ne_bytes(bytes));
+        let mut record = tempfile::NamedTempFile::new_in(&self.config)?;
+        record.write_all(token.as_bytes())?;
+        record.persist(active(&self.config, &self.root))?;
+        Ok(ExitCode::SUCCESS)
+    }
+
+    pub fn activate(&self) -> Result<ExitCode> {
+        let token = self.approval()?;
+        let path = self.config.join(&token);
+        let search = std::env::var_os("PATH").unwrap_or_default();
+        for app in self.apps.values() {
+            let command = &app.tool.command;
+            for dir in std::env::split_paths(&search) {
+                ensure!(
+                    dir == path || !dir.join(command).exists(),
+                    "{command} already exists in PATH"
+                );
+            }
+        }
+        if !path.exists() {
+            let temp = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(&self.config)?;
+            for (id, app) in &self.apps {
+                let mut wrapper = File::options()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o700)
+                    .open(temp.path().join(&app.tool.command))?;
+                let quote = |p: &Path| -> Result<String> {
+                    Ok(format!("'{}'", text(p)?.replace('\'', r"'\''")))
+                };
+                writeln!(
+                    wrapper,
+                    "#!/bin/sh\nexec {} --config-dir {} exec --app {id} --project {} --profile {token} -- \"$@\"",
+                    quote(&self.cli)?,
+                    quote(&self.config)?,
+                    quote(&self.root)?
+                )?;
+            }
+            fs::rename(temp.path(), &path)?;
+        }
+        println!("{}", text(&path)?);
+        Ok(ExitCode::SUCCESS)
+    }
+
+    pub fn run(
+        mut self,
+        name: &str,
+        profile: Option<String>,
+        args: Vec<String>,
+        limits: Limits,
+    ) -> Result<ExitCode> {
+        let token = self.approval()?;
+        if let Some(profile) = profile {
+            ensure!(
+                profile == token
+                    && std::env::current_dir()?
+                        .canonicalize()?
+                        .starts_with(&self.root),
+                "inactive wrapper or outside approved project"
+            );
+        }
+        self.app(name, &args)?;
+        let app = self.apps.remove(name).unwrap();
+        let tool = app.tool;
+        let workspace = match app.mode {
+            Mode::Ro => ReadOnly::wrap(Arc::new(app.grant)),
+            Mode::Scratch => ReadOnly::scratch(Arc::new(app.grant)),
+            Mode::Review => {
+                ensure!(
+                    std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+                    "review requires a terminal"
+                );
+                reviewed_grant(
+                    app.grant,
+                    &self.root.join(&tool.workspace),
+                    Arc::new(AskOnTerminal),
+                )?
+            }
+        };
+        let mut argv = vec![
+            "/bin/sh".into(),
+            "-ec".into(),
+            "cd \"$1\"; shift; exec \"$@\"".into(),
+            "capos".into(),
+            format!("/work/{}", tool.workspace),
+        ];
+        if app.lang {
+            let lang = std::env::var("LANG").context("requested LANG is not available")?;
+            argv.extend(["/bin/env".to_string(), format!("LANG={lang}")]);
+        }
+        argv.push(tool.entry);
+        argv.extend(args);
+        let vm = VmExecutor::new(VmConfig {
+            helper: self.helper,
+            libkrun: self.libkrun,
+            rootfs: tool.rootfs,
+            cpus: limits.cpus.unwrap_or(2),
+            ram_mib: limits.ram_mib.unwrap_or(4096),
+            timeout: Duration::from_secs(limits.timeout.unwrap_or(600)),
+        })
+        .export_on_success()
+        .with_control_limit(limits.control_mib);
+        execute_vm(
+            &vm,
+            &argv,
+            vec![(tool.workspace, Handler::Workspace(workspace))],
+        )
+    }
+}
+
+fn name_token(token: &str) -> bool {
+    token.len() == 97 && token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}

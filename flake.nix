@@ -62,7 +62,7 @@
             pathsToLink = [ "/bin" ];
             ignoreCollisions = true;
           };
-          closure = pkgs.closureInfo { rootPaths = [ env ]; };
+          closure = pkgs.closureInfo { rootPaths = [ env guest.util-linuxMinimal.bin ]; };
         in
         pkgs.runCommand "capos-guest-rootfs" { } ''
           mkdir -p $out/{dev,proc,sys,tmp,work,ctl,layers,etc,root,run,usr,nix/store}
@@ -72,6 +72,7 @@
           echo 'root:x:0:0:root:/root:/bin/sh' > $out/etc/passwd
           echo 'root:x:0:' > $out/etc/group
           install -m 0555 ${./guest/init.sh} $out/capos-init
+          ln -s ${guest.util-linuxMinimal.bin}/bin/script $out/capos-pty
         '';
       guestRootfs = pkgs: mkGuestRootfs pkgs (_: [ ]);
     in
@@ -113,6 +114,7 @@
                 rust
                 pkgs.wasm-tools
                 pkgs.just
+                pkgs.direnv
               ];
             }
             # The microVM executor loads libkrun at run time and boots the

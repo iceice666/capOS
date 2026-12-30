@@ -1,10 +1,11 @@
-//! Single-use vsock endpoints for native, non-interactive commands. Pump
+//! Single-use vsock endpoints for pipe and terminal commands. Pump
 //! bounded chunks in the helper wait loop so a silent peer cannot prevent
 //! deadline checks. Nothing on these sockets is interpreted as approval.
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
+use super::terminal::Terminal;
 use crate::vm_helper::PIPE_PORTS;
 
 enum Port {
@@ -70,15 +71,16 @@ fn ready(fd: i32, events: i16) -> io::Result<bool> {
 pub(super) struct Pipes {
     input: Port,
     output: Port,
-    errors: Port,
+    auxiliary: Port,
+    terminal: Option<Terminal>,
     status: Port,
     pending: Vec<u8>,
     code: Vec<u8>,
 }
 
 impl Pipes {
-    pub fn bind(root: &Path) -> io::Result<Self> {
-        let [input, output, errors, status] = PIPE_PORTS.map(|port| {
+    pub fn bind(root: &Path, tty: bool) -> io::Result<Self> {
+        let [input, output, auxiliary, status] = PIPE_PORTS.map(|port| {
             let socket = UnixListener::bind(root.join(port.to_string()))?;
             socket.set_nonblocking(true)?;
             Ok::<_, io::Error>(Port::Waiting(socket))
@@ -87,7 +89,13 @@ impl Pipes {
         Ok(Self {
             input: input?,
             output: output?,
-            errors: errors?,
+            auxiliary: auxiliary?,
+            terminal: if tty {
+                std::fs::write(root.join("control/tty"), b"")?;
+                Some(Terminal::enter()?)
+            } else {
+                None
+            },
             status: status?,
             pending: Vec::new(),
             code: Vec::new(),
@@ -104,6 +112,9 @@ impl Pipes {
             }
             let mut buf = [0; 8192];
             let n = io::stdin().read(&mut buf)?;
+            if self.terminal.is_some() && (n == 0 || buf[..n].contains(&0x1d)) {
+                return Err(io::Error::other("terminal disconnected"));
+            }
             if n == 0 {
                 self.input = Port::Closed;
                 return Ok(true);
@@ -132,7 +143,11 @@ impl Pipes {
     pub fn pump(&mut self) -> io::Result<bool> {
         let mut progress = self.send()?;
         progress |= self.output.output(1, io::stdout())?;
-        progress |= self.errors.output(2, io::stderr())?;
+        if let Some(terminal) = &mut self.terminal {
+            terminal.update(self.auxiliary.connect()?)?;
+        } else {
+            progress |= self.auxiliary.output(2, io::stderr())?;
+        }
         if let Some(socket) = self.status.connect()? {
             if !self.code.ends_with(b"\n") {
                 let mut buf = [0; 5];
@@ -148,7 +163,7 @@ impl Pipes {
             }
             if self.code.ends_with(b"\n")
                 && matches!(self.output, Port::Closed)
-                && matches!(self.errors, Port::Closed)
+                && (self.terminal.is_some() || matches!(self.auxiliary, Port::Closed))
             {
                 self.status = Port::Closed;
             }

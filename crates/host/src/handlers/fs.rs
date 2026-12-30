@@ -49,6 +49,32 @@ impl DirWorkspace {
         })
     }
 
+    /// Open a direct child of a pinned project directory. Profiles cannot
+    /// traverse a symlink, including one swapped in after approval.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    pub fn project_child(parent: &Dir, root: &Path, name: &str) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        if name.is_empty() || name.contains('/') || matches!(name, "." | "..") {
+            return Err(io::Error::other("expected one child directory"));
+        }
+        let component = std::ffi::CString::new(name)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // SAFETY: parent and the terminated single component live through openat.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), component.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new owned directory descriptor.
+        let dir = Dir::from_std_file(unsafe { std::fs::File::from_raw_fd(fd) });
+        let place = root.join(name);
+        Ok(Self {
+            dir,
+            label: place.display().to_string(),
+            place,
+            home: std::env::var_os("HOME").and_then(|home| Path::new(&home).canonicalize().ok()),
+        })
+    }
+
     /// Takes `home` as the home directory of the account.
     pub fn with_home(mut self, home: &Path) -> Self {
         self.home = home.canonicalize().ok();
