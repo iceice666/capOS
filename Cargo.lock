@@ -269,6 +269,7 @@ dependencies = [
  "similar",
  "tar",
  "tempfile",
+ "time",
  "toml",
  "ureq",
  "wasmtime",

@@ -115,6 +115,16 @@ enum Command {
     /// List saved change sets in the private directory, newest first.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     List,
+    /// Preview expired change sets across all projects in the private directory.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    Prune {
+        /// Select only change sets at least 24 hours old.
+        #[arg(long, required = true)]
+        expired: bool,
+        /// Ask on the terminal before deleting the listed change sets.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Preview a change set by ID, or use "latest" in the current project.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Diff { id: String },
@@ -357,6 +367,8 @@ fn real_main() -> Result<ExitCode> {
         Command::Codex(options) => codex::run(cli.config_dir, options),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::List => changeset::list(cli.config_dir),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Prune { confirm, .. } => changeset::prune(cli.config_dir, confirm),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Diff { id } => changeset::run(cli.config_dir, id, changeset::Action::Diff),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]

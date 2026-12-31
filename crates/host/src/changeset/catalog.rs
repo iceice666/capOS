@@ -2,9 +2,10 @@
 //! access to a workspace. The chosen ID still goes through the locked review.
 use super::*;
 
-struct Entry {
-    id: String,
-    record: Record,
+pub(super) struct Entry {
+    pub(super) id: String,
+    pub(super) record: Record,
+    pub(super) metadata: fs::Metadata,
     modified: SystemTime,
 }
 
@@ -21,18 +22,17 @@ impl Entry {
         (self.record.created, self.modified)
     }
 
-    fn line(&self, time: u64) -> String {
+    pub(super) fn line(&self, time: u64) -> String {
         let record = &self.record;
-        let status = if record.valid_at(time) {
-            let left = TTL - (time - record.created);
-            format!(
+        let status = match record.age_at(time) {
+            Age::Future => "warning: created in the future".to_owned(),
+            Age::Expired => "expired".to_owned(),
+            Age::Active(left) => format!(
                 "expires in {}h {:02}m {:02}s",
                 left / 3600,
                 left / 60 % 60,
                 left % 60
-            )
-        } else {
-            "expired".to_owned()
+            ),
         };
         let warning = if record.incomplete {
             "incomplete | "
@@ -41,26 +41,54 @@ impl Entry {
         };
         let target = review::shown_name(&record.target.to_string_lossy());
         let commits = match record.commits {
-            0 => String::new(),
-            1 => "1 commit | ".to_owned(),
-            n => format!("{n} commits | "),
+            1 => "1 commit".to_owned(),
+            n => format!("{n} commits"),
         };
-        format!("{}  {warning}{commits}{status}  {target}", self.id)
+        let deadline = record
+            .created
+            .checked_add(TTL)
+            .and_then(|t| i64::try_from(t).ok())
+            .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok())
+            .map(|t| {
+                format!(
+                    "{} {:02}:{:02}:{:02} UTC",
+                    t.date(),
+                    t.hour(),
+                    t.minute(),
+                    t.second()
+                )
+            })
+            .unwrap_or_else(|| "out of range".to_owned());
+        format!(
+            "{}  {warning}{commits} | {} bytes | {status} ({deadline})  {target}",
+            self.id,
+            self.metadata.len()
+        )
     }
+}
+
+pub(super) fn verified_record(file: &mut File, id: &str) -> Result<Record> {
+    verify(file, id)?;
+    // JSON errors can quote private fields. Only report the outer context.
+    header(&mut BufReader::new(file)).context("invalid change set header")
 }
 
 fn inspect(path: &Path, id: &str) -> Result<Entry> {
     let mut file = open_set(path)?;
-    verify(&mut file, id)?;
-    let record = header(&mut BufReader::new(&file))?;
+    let metadata = file.metadata()?;
+    let record = verified_record(&mut file, id)?;
     Ok(Entry {
         id: id.to_owned(),
         record,
-        modified: file.metadata()?.modified()?,
+        modified: metadata.modified()?,
+        metadata,
     })
 }
 
-fn scan(config: &Path, mut unreadable: impl FnMut(&str) -> Result<()>) -> Result<Vec<Entry>> {
+pub(super) fn scan(
+    config: &Path,
+    mut unreadable: impl FnMut(&str, &anyhow::Error) -> Result<()>,
+) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for dirent in fs::read_dir(config)? {
         let dirent = dirent?;
@@ -74,7 +102,7 @@ fn scan(config: &Path, mut unreadable: impl FnMut(&str) -> Result<()>) -> Result
         };
         match inspect(&dirent.path(), id) {
             Ok(entry) => entries.push(entry),
-            Err(_) => unreadable(id)?,
+            Err(error) => unreadable(id, &error)?,
         }
     }
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.saved()));
@@ -84,8 +112,8 @@ fn scan(config: &Path, mut unreadable: impl FnMut(&str) -> Result<()>) -> Result
 pub fn list(config: Option<PathBuf>) -> Result<ExitCode> {
     let config = profile::private_dir(config)?;
     let mut damaged = false;
-    let entries = scan(&config, |id| {
-        println!("{id}  damaged or unreadable");
+    let entries = scan(&config, |id, error| {
+        println!("{id}  damaged or unreadable: {error}");
         damaged = true;
         Ok(())
     })?;
@@ -102,7 +130,7 @@ pub fn list(config: Option<PathBuf>) -> Result<ExitCode> {
 pub(super) fn latest(config: &Path, current: &Path) -> Result<String> {
     // A broken header may belong to the newest set. Never silently substitute
     // an older set, even when its workspace still matches.
-    let entries = scan(config, |id| {
+    let entries = scan(config, |id, _| {
         anyhow::bail!("damaged or unreadable change set {id}; run capos list and specify an ID")
     })?;
     let missing = "no change sets for the current project or workspace; run capos list";
@@ -191,7 +219,7 @@ mod tests {
         fs::write(config.join("changes-bad-name"), "unrelated")?;
         assert!(latest(config, &project).is_err());
         let mut unreadable = Vec::new();
-        let intact = scan(config, |id| {
+        let intact = scan(config, |id, _| {
             unreadable.push(id.to_owned());
             Ok(())
         })?;
@@ -221,7 +249,9 @@ mod tests {
             token: "private".into(),
         });
         let id = pending.save(tmp.path(), &mut io::empty())?;
-        let entries = scan(tmp.path(), |_| anyhow::bail!("unexpected unreadable set"))?;
+        let entries = scan(tmp.path(), |_, _| {
+            anyhow::bail!("unexpected unreadable set")
+        })?;
         let line = entries[0].line(1 + TTL);
         assert!(line.starts_with(&id));
         assert!(line.contains("incomplete"));

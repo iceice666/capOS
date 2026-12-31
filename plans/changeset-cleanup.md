@@ -2,7 +2,7 @@
 
 **目標**是讓使用者先查看所有專案累積的過期變更集，再於主機終端逐批確認清理。全程不需要開啟原專案、啟動 VM 或連網。
 
-目前 [延後審閱](../docs/general-purpose-execution.md#延後審查) 的變更集在 24 小時後無法預覽或套用，仍須逐筆執行 `capos discard ID`。除了檔案差異，[Codex 的提交歷史](../docs/codex.md#一起匯出-git-提交歷史) 還可能含有最後版本已刪除的內容。使用者需要知道哪些資料仍留在私人目錄。
+[延後審閱](../docs/general-purpose-execution.md#延後審查) 的變更集滿 24 小時就無法預覽差異或套用。除了檔案差異，[Codex 的提交歷史](../docs/codex.md#一起匯出-git-提交歷史) 還可能含有最後版本已刪除的內容。現在可[批次清理](../docs/general-purpose-execution.md#清理過期變更集)，也可用 `capos discard ID` 逐筆移除。
 
 ## 使用流程
 
@@ -33,4 +33,15 @@ capos prune --expired --confirm
 | 混入損壞檔、符號連結、硬連結、Cargo 快取與 catalog | 全部保留。可疑變更集列出原因，其他種類檔案不納入統計。 |
 | 同時存在舊版標頭、未完成工作與含提交歷史的變更集 | 可讀舊格式仍按原期限處理。未過期的變更集仍可依原規則審閱。 |
 
-在兩份審閱文件補上清理範例與退出碼。首版只處理使用者主動啟動的清理，沿用私人目錄由本人管理的信任前提。移除檔名無法保證清除備份或磁碟上的所有副本。
+首版只處理使用者主動啟動的清理，沿用私人目錄由本人管理的信任前提。移除檔名無法保證清除備份或磁碟上的所有副本。
+
+## 驗收紀錄
+
+本次使用 Apple Silicon macOS 的 capOS 沙箱、Rust 1.101.0 和暫存私人目錄，全程離線，無需 VM。
+
+| 檢查 | 結果 |
+| --- | --- |
+| `just check` | 格式與工作區、Wasm guest 的 Clippy 通過 |
+| `cargo test -p capos --bin capos changeset::` | 15 項通過，涵蓋時間邊界、時鐘回撥、確認輸入、逐筆重驗、部分完成與移除失敗 |
+| `cargo test -p capos --test prune -- --skip pty_` | 3 項通過，涵蓋跨專案預覽、舊標頭、提交歷史、可疑檔案、無終端與目錄權限 |
+| `cargo test -p capos --test prune pty_` | 待驗收。沙箱無法開啟 PTY，`openpty` 回傳 -1。需在有 PTY 的主機驗證互動同意、取消與 EOF、確認期間的跨程序異動 |

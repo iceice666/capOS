@@ -21,11 +21,20 @@ use super::profile::{self, Profile};
 mod catalog;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) mod history;
+mod prune;
 pub use catalog::list;
+pub use prune::prune;
 
 const HEADER_LIMIT: u64 = 64 * 1024;
 const HISTORY_LIMIT: usize = 32 * 1024 * 1024;
 const TTL: u64 = 24 * 3600;
+
+#[derive(PartialEq, Eq)]
+enum Age {
+    Future,
+    Active(u64),
+    Expired,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Approval {
@@ -78,12 +87,20 @@ impl Record {
         Ok(id)
     }
 
-    fn valid_at(&self, time: u64) -> bool {
-        time.checked_sub(self.created).is_some_and(|age| age < TTL)
+    fn age_at(&self, time: u64) -> Age {
+        match time.checked_sub(self.created) {
+            None => Age::Future,
+            Some(age) if age < TTL => Age::Active(TTL - age),
+            Some(_) => Age::Expired,
+        }
     }
 
     fn grant(&self, config: &Path) -> Result<DirWorkspace> {
-        ensure!(self.valid_at(now()?), "expired change set");
+        match self.age_at(now()?) {
+            Age::Active(_) => (),
+            Age::Future => anyhow::bail!("change set created in the future"),
+            Age::Expired => anyhow::bail!("expired change set"),
+        }
         let config = profile::config_path(Some(config.to_owned()), &self.target.canonicalize()?)?;
         if let Some(app) = &self.approval {
             let (path, grant) = Profile::load(Some(config), app.project.clone())?
