@@ -11,7 +11,17 @@ capOS 是用 Rust 寫的能力式沙箱（capability-based sandbox），用來�
 
 ## 快速開始
 
-準備好支援 flakes 的 Nix，在專案根目錄執行以下指令。這個範例不需要 direnv、AI 帳號或私人設定。
+使用支援 flakes 的 Nix，在可信的 capOS 原始碼目錄就能執行 CLI。
+
+```sh
+nix run . -- --help
+nix build .#capos
+./result/bin/capos plan --help
+```
+
+`nix build` 和 `nix build .#capos` 會建置同一個 CLI。若要長期使用，可用 [Home Manager](docs/general-purpose-execution.md#direnv-與-home-manager) 匯入 `inputs.capos.homeManagerModules.default` 並設定 `programs.capos.enable = true;`，由模組安裝 CLI 和 direnv 整合。
+
+以下範例另用開發環境建置 Wasm 元件，不需要 direnv、AI 帳號或私人設定。
 
 ```sh
 nix develop
@@ -73,11 +83,16 @@ tools = true
 
 **連線推論時，助理讀得到的內容都可能傳給模型服務。** 請只開放可以分享的資料。若資料必須留在本機，可使用[離線執行](docs/general-purpose-execution.md#離線執行)。
 
-用來核准專案的 `capos` 執行檔必須位於專案外。確認信任這份原始碼後，可在 `nix develop` 中從專案根目錄安裝。
+用來核准專案的 `capos` 執行檔必須位於專案外。已用 Home Manager 安裝時，請跳過以下的 Cargo 安裝步驟。若要手動安裝，請先確認信任這份原始碼，再於 `nix develop` 中從專案根目錄執行下列指令。
 
 ```sh
 cargo install --locked --path crates/host --root "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
+```
+
+兩種方式都要準備私人的設定目錄。
+
+```sh
 mkdir -p "$HOME/.config/capos"
 chmod 700 "$HOME/.config/capos"
 ```
@@ -98,7 +113,7 @@ capos claude --profile read --check
 
 ### 用 direnv 自動切換指令
 
-將 [capos.sh](integrations/direnv/capos.sh) 安裝到 `~/.config/direnv/lib/capos.sh`，並使用支援 `require_allowed` 的 direnv。本專案的 [.envrc](.envrc) 只需要兩行。
+使用支援 `require_allowed` 的 direnv。Home Manager 模組會安裝 [capos.sh](integrations/direnv/capos.sh)，手動安裝時請放在 `~/.config/direnv/lib/capos.sh`。本專案的 [.envrc](.envrc) 只需要兩行。
 
 ```sh
 use flake

@@ -37,7 +37,7 @@ tools = true
 
 只在信任的專案使用 direnv。**direnv、整份 `.envrc` 和其中的 `use flake` 都在主機執行**。如果只需要核准過的工具包，`.envrc` 一行 `use capos` 就夠了。現有的 `use flake` 和 `use capos` 也可以保留。
 
-從 capOS 原始碼目錄安裝下列檔案。使用 [Home Manager 模組](../integrations/home-manager.nix) 時已包含這些檔案。
+從 capOS 原始碼目錄安裝下列檔案。使用 [Home Manager 模組](general-purpose-execution.md#direnv-與-home-manager) 時已包含這些檔案。若已設定 `programs.capos.enableZshIntegration` 或 `programs.capos.enableFishIntegration`，可跳過對應的手動載入步驟，直接檢查 `.envrc`。
 
 ```sh
 mkdir -p ~/.config/direnv/lib ~/.config/capos-hooks

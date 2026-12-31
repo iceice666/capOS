@@ -384,7 +384,33 @@ capos prune --expired --confirm   # 重新列出候選項目，等待終端確�
 
 預設只會把已核准的指令加入 `PATH`。在 Apple Silicon 上可另外啟用 [zsh 和 fish 自動進入沙箱](shell.md)，讓整個互動式 shell 在離線專案副本中執行。
 
-把可信的 capos 執行檔連結至 `~/.local/bin/capos`，並將 [capos.sh](../integrations/direnv/capos.sh) 安裝到使用者的 `~/.config/direnv/lib/capos.sh`。也可以在 Home Manager 的 `imports` 加入 `(import /path/to/capOS/integrations/home-manager.nix { caposBin = "/opt/capos/target/debug/capos"; })`。私人 catalog 和核准紀錄由使用者管理。
+[Home Manager 模組](../integrations/module.nix) 預設安裝目前平台的 `packages.capos`，也就是 `nix build` 和 `nix run .` 使用的主機 CLI。若以 `inputs.capos` 引入 capOS flake，並透過 Home Manager 的 `extraSpecialArgs` 傳入 `inputs`，可以這樣設定。
+
+```nix
+{ inputs, ... }:
+{
+  imports = [ inputs.capos.homeManagerModules.default ];
+  programs.capos = {
+    enable = true;
+    # enableZshIntegration = true;
+    # enableFishIntegration = true;
+  };
+}
+```
+
+套用 Home Manager 設定後，開新終端執行 `capos --help`。模組會將 CLI 加入 `home.packages`、啟用 direnv、安裝 `use capos` 和兩個 shell hook。這些 hook 固定呼叫 `~/.local/bin/capos`，模組也會在這裡建立指向同一份 CLI 的連結。若該位置已有手動安裝的執行檔，請先備份或移到其他可信路徑，避免連結衝突。
+
+| 安裝方式 | Home Manager 設定 |
+| --- | --- |
+| 使用 flake 內建版本 | 只設定 `programs.capos.enable = true;` |
+| 使用自訂 Nix 套件 | 另設 `programs.capos.package = pkgs.myCapos;`，套件須提供 `bin/capos` |
+| 沿用手動安裝的 CLI | 另設 `programs.capos.binary = "/opt/capos/bin/capos";`，會優先使用此路徑並略過套件安裝 |
+
+私人 catalog 和核准紀錄由你在 Nix store 外管理。首次使用請[建立權限為 0700 的目錄](../README.md#在專案中啟用-codex-和-claude-code)，依需要準備工具包或 VM 映像，設定 `~/.config/capos/catalog.toml`，再到專案執行 `capos approve`。升級前請先處理待審變更集。若 CLI 的 store 路徑改變，請重新檢查計畫、核准並執行 `direnv reload`。
+
+兩個 shell 選項預設關閉。若已由 Home Manager 管理對應的 shell 並啟用其 direnv 整合，可取消相應的註解，在 direnv 之後載入 hook。**自動進入會替換目前的 shell**，還需私人 catalog 和專案都允許 `auto_enter`，並由你核准計畫。詳見[設定步驟](shell.md)。
+
+既有的 `(import /path/to/capOS/integrations/home-manager.nix { caposBin = "/opt/capos/bin/capos"; })` 仍可繼續使用。手動安裝時，將可信的 capos 執行檔連結至 `~/.local/bin/capos`，再將 [capos.sh](../integrations/direnv/capos.sh) 安裝到 `~/.config/direnv/lib/capos.sh`。
 
 在可信專案的 `.envrc` 加入 `use capos`。先完成 capOS 的 plan 和 approve，再依 direnv 的提示分別核准 `.envrc` 與 `capos.toml`。整合使用 [require_allowed](https://direnv.net/man/direnv-stdlib.1.html) 追蹤相對路徑 `capos.toml`。缺少這個函式的舊版 direnv 只接受明列完整檔案內容的寫法。假設專案只選用基本 Codex profile，對應的 `.envrc` 如下。
 

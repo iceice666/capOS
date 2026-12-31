@@ -132,9 +132,20 @@
       guestRootfs = pkgs: mkGuestRootfs pkgs { };
     in
     {
+      homeManagerModules.default = import ./integrations/module.nix { inherit (self) packages; };
+
+      checks = nixpkgs.lib.genAttrs systems (system: { inherit (self.packages.${system}) capos; });
+
       packages = forEachSystem (
         pkgs:
-        pkgs.lib.optionalAttrs
+        let
+          capos = pkgs.callPackage ./package.nix { };
+        in
+        {
+          inherit capos;
+          default = capos;
+        }
+        // pkgs.lib.optionalAttrs
           (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.system == "aarch64-darwin")
           {
             guest-rootfs = guestRootfs pkgs;
