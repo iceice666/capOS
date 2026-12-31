@@ -11,3 +11,8 @@ socket = "ask"
 
 [claude]
 profile = "read"
+
+[shell]
+profile = "development"
+auto_enter = true
+tools = true
