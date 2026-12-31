@@ -16,6 +16,7 @@ use capos::handlers::vm::Interrupts;
 
 use super::Streams;
 
+pub(crate) mod shell;
 pub(crate) mod test_broker;
 pub(crate) mod test_mcp;
 mod test_runner;

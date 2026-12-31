@@ -418,3 +418,107 @@ impl Profile {
         ))
     }
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ShellProfile {
+    #[serde(default)]
+    pub auto_enter: bool,
+    pub tools: Option<DevTools>,
+    pub idle_timeout: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShellRequest {
+    profile: String,
+    #[serde(default)]
+    auto_enter: bool,
+    #[serde(default)]
+    tools: bool,
+}
+
+impl ShellProfile {
+    pub(super) fn resolve(
+        request: toml::Table,
+        mut catalog: BTreeMap<String, Self>,
+        hash: &mut Sha256,
+        root: &Path,
+    ) -> Result<(String, Self)> {
+        let request: ShellRequest = request.try_into().context("capos.toml [shell]")?;
+        let id = request.profile;
+        ensure!(name(&id), "invalid shell profile name");
+        let mut preset = catalog
+            .remove(&id)
+            .with_context(|| format!("shell {id} is not in catalog"))?;
+        ensure!(
+            preset.idle_timeout != Some(0),
+            "idle_timeout must be positive"
+        );
+        preset.auto_enter = grant("shell.auto_enter", request.auto_enter, preset.auto_enter)?;
+        if request.tools {
+            resolve_tools(
+                preset
+                    .tools
+                    .as_mut()
+                    .context("shell.tools not granted by private catalog")?,
+                hash,
+                root,
+            )?;
+        } else {
+            preset.tools = None;
+        }
+        Ok((id, preset))
+    }
+
+    pub fn idle_seconds(&self) -> u64 {
+        self.idle_timeout
+            .unwrap_or(crate::codex::DEFAULT_IDLE_TIMEOUT)
+    }
+
+    pub fn fish(&self) -> Option<PathBuf> {
+        let binary = self.tools.as_ref()?.bundle.join("bin/fish");
+        binary.is_file().then_some(binary)
+    }
+
+    pub(super) fn plan(&self, id: &str) {
+        println!(
+            "Shell {id}  native macOS  /bin/zsh | auto_enter={} | idle_timeout={} s",
+            self.auto_enter,
+            self.idle_seconds()
+        );
+        println!(
+            "  offline | interactive PTY | filtered project copy | save file edits for review, including partial edits on failure"
+        );
+        if self.auto_enter {
+            println!("  installed shell hook replaces the invoking shell, exit ends the session");
+        }
+        if let Some(tools) = &self.tools {
+            println!(
+                "  offline development tools {:?}, Cargo sources {:?} | local Git snapshot | fish={}",
+                tools.bundle,
+                tools.vendor,
+                self.fish().is_some()
+            );
+        }
+    }
+}
+
+impl Profile {
+    pub(crate) fn shell(self, activation: Option<&str>) -> Result<(ShellProfile, Approval)> {
+        let token = self.check_activation(activation)?;
+        let (id, preset) = self.shell.context("shell not requested by this project")?;
+        ensure!(
+            activation.is_none() || preset.auto_enter,
+            "automatic shell entry not granted"
+        );
+        Ok((
+            preset,
+            Approval {
+                project: self.root,
+                name: format!("shell:{id}"),
+                token,
+            },
+        ))
+    }
+}

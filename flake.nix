@@ -183,6 +183,7 @@
                 pkgs.just
                 pkgs.python3
                 pkgs.direnv
+                pkgs.fish
               ];
             }
             # The microVM executor loads libkrun at run time and boots the

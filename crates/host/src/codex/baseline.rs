@@ -30,7 +30,7 @@ const POLICY: &str = r#"
 (allow file-write* (subpath (param "REPO")))
 "#;
 
-pub(super) fn initialize(work: &Path, bundle: &Path) -> Result<()> {
+pub(crate) fn initialize(work: &Path, bundle: &Path) -> Result<()> {
     let git = bundle.join("bin/git").canonicalize()?;
     let policy = format!("{}{POLICY}", super::tools::git_policy(bundle)?);
     let scratch = work.parent().context("missing scratch directory")?;

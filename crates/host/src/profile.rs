@@ -24,7 +24,7 @@ use super::{Limits, execute_vm};
 mod agents;
 mod cache;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use agents::{ClaudeProfile, CodexProfile};
+use agents::{ClaudeProfile, CodexProfile, ShellProfile};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +39,9 @@ struct Catalog {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[serde(default)]
     claude: BTreeMap<String, ClaudeProfile>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(default)]
+    shell: BTreeMap<String, ShellProfile>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +155,7 @@ struct Project {
     codex: NativeRequests,
     #[serde(default, deserialize_with = "native_requests")]
     claude: NativeRequests,
+    shell: Option<toml::Table>,
 }
 
 // Keep name lists as shorthand for selecting only the base profile. Decode
@@ -221,6 +225,8 @@ pub struct Profile {
     codex: BTreeMap<String, CodexProfile>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     claude: BTreeMap<String, ClaudeProfile>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    shell: Option<(String, ShellProfile)>,
     fingerprint: String,
 }
 
@@ -376,11 +382,14 @@ impl Profile {
         let project: Project =
             toml::from_str(&data).map_err(|e| anyhow!("capos.toml: {}", e.message()))?;
         ensure!(
-            !project.apps.is_empty() || !project.codex.is_empty() || !project.claude.is_empty(),
+            !project.apps.is_empty()
+                || !project.codex.is_empty()
+                || !project.claude.is_empty()
+                || project.shell.is_some(),
             "no apps requested"
         );
         ensure!(
-            (project.codex.is_empty() && project.claude.is_empty())
+            (project.codex.is_empty() && project.claude.is_empty() && project.shell.is_none())
                 || cfg!(all(target_os = "macos", target_arch = "aarch64")),
             "Native profiles require Apple Silicon macOS"
         );
@@ -516,6 +525,11 @@ impl Profile {
             &mut hash,
             &root,
         )?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let shell = project
+            .shell
+            .map(|request| ShellProfile::resolve(request, catalog.shell, &mut hash, &root))
+            .transpose()?;
         let fingerprint = format!("{:x}", hash.finalize());
         Ok(Self {
             config,
@@ -527,6 +541,8 @@ impl Profile {
             codex,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             claude,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            shell,
             fingerprint,
         })
     }
@@ -600,6 +616,10 @@ impl Profile {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         for (id, preset) in &self.claude {
+            preset.plan(id);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some((id, preset)) = &self.shell {
             preset.plan(id);
         }
         println!("fingerprint {}", self.fingerprint);
@@ -699,6 +719,14 @@ impl Profile {
                     )?;
                 }
             }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if self
+                .shell
+                .as_ref()
+                .is_some_and(|(_, preset)| preset.auto_enter)
+            {
+                File::create_new(temp.path().join(".auto-shell"))?;
+            }
             fs::rename(temp.path(), &path)?;
         }
         println!("{}", text(&path)?);
@@ -715,10 +743,21 @@ impl Profile {
         if codex {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
-                ensure!(
-                    self.codex.get(name).is_some_and(|preset| preset.review),
-                    "Codex review access required"
-                );
+                // Both use the same filtered snapshot. A colon cannot appear
+                // in a Codex profile name.
+                if let Some(id) = name.strip_prefix("shell:") {
+                    ensure!(
+                        self.shell
+                            .as_ref()
+                            .is_some_and(|(requested, _)| requested == id),
+                        "shell review access required"
+                    );
+                } else {
+                    ensure!(
+                        self.codex.get(name).is_some_and(|preset| preset.review),
+                        "Codex review access required"
+                    );
+                }
                 let workspace = DirWorkspace::open(&self.root)?;
                 return Ok((self.root, workspace));
             }

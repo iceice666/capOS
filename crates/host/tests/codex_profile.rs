@@ -1531,3 +1531,58 @@ bundle={bundle:?}
     }
     f.assert_no_changes();
 }
+
+fn interactive_shell(shell: &str, bundle: Option<PathBuf>) {
+    let f = Fixture::new();
+    let mut policy = "[shell.dev]\nauto_enter = true\n".to_owned();
+    if let Some(bundle) = &bundle {
+        policy.push_str(&format!("[shell.dev.tools]\nbundle = {bundle:?}\n"));
+    }
+    fs::write(f.private.join("catalog.toml"), policy).unwrap();
+    fs::write(
+        f.root.join("capos.toml"),
+        format!(
+            "[shell]\nprofile = 'dev'\nauto_enter = true\ntools = {}\n",
+            bundle.is_some()
+        ),
+    )
+    .unwrap();
+    fs::write(f.root.join(".env"), "private").unwrap();
+    f.authorize();
+    let bin = PathBuf::from(f.ok(&["activate"]));
+    let log = terminal(
+        f.cli()
+            .current_dir(f.root.join("src"))
+            .env("HOST_SECRET", "private")
+            .args(["shell", shell, "--project", "..", "--activation"])
+            .arg(bin.file_name().unwrap()),
+        "[capOS]",
+        b"/bin/sh -c 'test -z \"$HOST_SECRET\" && test \"$CAPOS_SANDBOX\" = 1 && test ! -e ../.env && test -f ../notes && echo edited > ../notes'; exit 0\r",
+        0,
+    );
+    assert!(log.contains("saved change set"), "{log}");
+    assert_eq!(
+        fs::read_to_string(f.root.join("notes")).unwrap(),
+        "original\n"
+    );
+    assert!(f.ok(&["diff", "latest"]).contains("+edited"));
+    f.ok(&["revoke"]);
+    rejected(
+        f.cli().args(["diff", "latest"]).output().unwrap(),
+        "not approved",
+    );
+}
+
+#[test]
+fn interactive_shell_zsh_saves_only_for_review() {
+    interactive_shell("zsh", None);
+}
+
+#[test]
+#[ignore = "requires CAPOS_CODEX_TOOLS with fish"]
+fn interactive_shell_fish_saves_only_for_review() {
+    interactive_shell(
+        "fish",
+        Some(std::env::var_os("CAPOS_CODEX_TOOLS").unwrap().into()),
+    );
+}

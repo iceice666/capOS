@@ -16,5 +16,10 @@ use_capos() {
     watch_file "$config/catalog.toml"
     bin=$("$cli" --config-dir "$config" activate --project "$PWD") || return 1
     [[ "$bin" = /* && -d "$bin" ]] || return 1
+    # Only a host-created activation can opt in. The shell command checks
+    # the token, project, current directory and grant again before launch.
+    if [[ -f "$bin/.auto-shell" ]]; then
+        export CAPOS_SHELL_PROJECT="$PWD" CAPOS_SHELL_ACTIVATION="${bin##*/}"
+    fi
     PATH_add "$bin"
 }

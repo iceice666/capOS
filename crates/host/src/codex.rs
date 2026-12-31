@@ -23,7 +23,7 @@ use super::native::{self, Sandbox};
 use super::profile::Profile;
 use super::{Streams, execute_vm};
 
-mod baseline;
+pub(crate) mod baseline;
 pub(crate) mod export;
 mod git_config;
 mod home;

@@ -109,6 +109,9 @@ enum Command {
     /// Run Claude Code with only Anthropic Messages inference (VM by default).
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Claude(claude::Options),
+    /// Start an approved offline interactive shell in a filtered project copy.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Shell(native::shell::Options),
     /// Run Codex CLI in macOS Seatbelt with only OpenAI Responses inference.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Codex(codex::Options),
@@ -363,6 +366,8 @@ fn real_main() -> Result<ExitCode> {
         Command::NpmBuild(options) => npm::build(options),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Claude(options) => claude::run(cli.config_dir, options),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        Command::Shell(options) => native::shell::run(cli.config_dir, options),
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         Command::Codex(options) => codex::run(cli.config_dir, options),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]

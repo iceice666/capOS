@@ -6,6 +6,7 @@ capOS 是用 Rust 寫的能力式沙箱（capability-based sandbox），用來�
 | --- | --- | --- |
 | 檢查 Wasm 元件匯入哪些主機函式，並限制實際操作 | `capos inspect`、`capos run` | Wasmtime，無需 VM |
 | 離線跑指令、開啟終端或測試建置 | [`capos exec`](docs/general-purpose-execution.md#離線執行) | Linux microVM，主機需有 KVM 或使用 Apple Silicon |
+| 進入專案後自動在離線副本執行 zsh 或 fish | [`capos shell` 和 direnv hook](docs/shell.md) | Apple Silicon 上的 macOS 原生沙箱 |
 | 在專案副本中使用 AI 助理 | [`capos codex`](docs/codex.md)、[`capos claude`](docs/claude-code.md) | Apple Silicon 上的 macOS 原生沙箱，Claude Code 另支援 Linux microVM |
 
 ## 快速開始
@@ -97,7 +98,7 @@ use flake
 use capos
 ```
 
-`use flake` 載入開發環境，`use capos` 讀取已核准的 `capos.toml`，將對應指令加入 `PATH`。進入目錄時不會啟動助理。
+`use flake` 載入開發環境，`use capos` 讀取已核准的 `capos.toml`，將對應指令加入 `PATH`。進入目錄時不會啟動助理。**只做這兩步時，直接輸入的 `cargo build`、`git` 等一般指令仍在主機執行。** 若希望整個互動式 shell 在沙箱裡執行，請另外設定 [zsh 或 fish 自動進入沙箱](docs/shell.md)。
 
 完成 capOS 授權後，檢查 `.envrc` 並執行 `direnv allow`。若 direnv 提示要核准 `capos.toml`，請檢查後再次執行。用 `command -v codex` 和 `command -v claude` 確認兩者都指向 `~/.config/capos/` 下的啟用目錄，再直接使用這些指令。舊版 direnv 的相容寫法見 [direnv 與 Home Manager](docs/general-purpose-execution.md#direnv-與-home-manager)。
 

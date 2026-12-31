@@ -541,3 +541,91 @@ fn current_approval_permits_reviewed_edits() {
         simulated_review(deferred, review::Approval::Current);
     }
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod shell {
+    use super::*;
+
+    const POLICY: &str = "[shell.dev]\nauto_enter = true\n";
+    const REQUEST: &str = "[shell]\nprofile = 'dev'\n";
+
+    fn fixture(auto_enter: bool) -> Fixture {
+        let f = Fixture::new();
+        fs::write(f.private.join("catalog.toml"), POLICY).unwrap();
+        let request = if auto_enter {
+            format!("{REQUEST}auto_enter = true\n")
+        } else {
+            REQUEST.to_string()
+        };
+        fs::write(f.root.join("capos.toml"), request).unwrap();
+        f
+    }
+
+    #[test]
+    fn auto_entry_and_tools_need_separate_grants() {
+        let f = fixture(true);
+        fs::write(f.private.join("catalog.toml"), "[shell.dev]\n").unwrap();
+        rejected(f.cli().arg("plan").output().unwrap(), "shell.auto_enter");
+        for (option, reason) in [
+            ("tools = true", "shell.tools"),
+            ("binary = '/bin/sh'", "unknown field"),
+            ("auto_enter = 'yes'", "capos.toml"),
+        ] {
+            fs::write(f.root.join("capos.toml"), format!("{REQUEST}{option}")).unwrap();
+            rejected(f.cli().arg("plan").output().unwrap(), reason);
+        }
+        fs::write(f.root.join("capos.toml"), "shell = ['dev', true]").unwrap();
+        rejected(f.cli().arg("plan").output().unwrap(), "capos.toml");
+    }
+
+    #[test]
+    fn manual_shell_never_activates_a_hook() {
+        let f = fixture(false);
+        let bin = f.approve().parent().unwrap().to_owned();
+        assert!(!bin.join(".auto-shell").exists());
+        let plan = f.ok(&["plan"]);
+        assert!(plan.contains("auto_enter=false") && plan.contains("offline"));
+        rejected(
+            f.cli()
+                .args(["shell", "--activation"])
+                .arg(bin.file_name().unwrap())
+                .output()
+                .unwrap(),
+            "automatic shell entry not granted",
+        );
+        rejected(
+            f.cli().args(["shell", "fish"]).output().unwrap(),
+            "bin/fish",
+        );
+        rejected(
+            f.cli().args(["shell", "zsh"]).output().unwrap(),
+            "requires a terminal",
+        );
+    }
+
+    #[test]
+    fn hook_is_bound_to_the_approved_project_and_token() {
+        let f = fixture(true);
+        let bin = f.approve().parent().unwrap().to_owned();
+        assert!(bin.join(".auto-shell").is_file());
+        assert!(f.ok(&["plan"]).contains("auto_enter=true"));
+        let launch = |cwd: &std::path::Path| {
+            f.cli()
+                .current_dir(cwd)
+                .args(["shell", "zsh", "--project"])
+                .arg(&f.root)
+                .arg("--activation")
+                .arg(bin.file_name().unwrap())
+                .output()
+                .unwrap()
+        };
+        rejected(launch(&f.root.join("src")), "requires a terminal");
+        rejected(launch(&f.private), "outside approved project");
+        f.ok(&["revoke"]);
+        rejected(launch(&f.root), "not approved");
+        f.approve();
+        rejected(launch(&f.root), "inactive wrapper");
+        fs::write(f.root.join("capos.toml"), REQUEST).unwrap();
+        rejected(launch(&f.root), "stale");
+    }
+}

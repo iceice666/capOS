@@ -379,6 +379,8 @@ capos prune --expired --confirm   # 重新列出候選項目，等待終端確�
 
 ### direnv 與 Home Manager
 
+預設只會把已核准的指令加入 `PATH`。在 Apple Silicon 上可另外啟用 [zsh 和 fish 自動進入沙箱](shell.md)，讓整個互動式 shell 在離線專案副本中執行。
+
 把可信的 capos 執行檔連結至 `~/.local/bin/capos`，並將 [capos.sh](../integrations/direnv/capos.sh) 安裝到使用者的 `~/.config/direnv/lib/capos.sh`。也可以在 Home Manager 的 `imports` 加入 `(import /path/to/capOS/integrations/home-manager.nix { caposBin = "/opt/capos/target/debug/capos"; })`。私人 catalog 和核准紀錄由使用者管理。
 
 在可信專案的 `.envrc` 加入 `use capos`。先完成 capOS 的 plan 和 approve，再依 direnv 的提示分別核准 `.envrc` 與 `capos.toml`。整合使用 [require_allowed](https://direnv.net/man/direnv-stdlib.1.html) 追蹤相對路徑 `capos.toml`。缺少這個函式的舊版 direnv 只接受明列完整檔案內容的寫法。假設專案只選用基本 Codex profile，對應的 `.envrc` 如下。

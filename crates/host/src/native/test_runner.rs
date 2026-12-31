@@ -13,25 +13,6 @@ use anyhow::{Context, Result, ensure};
 use super::{isolate_descriptors, parameter, staging_root};
 use crate::codex::tools::DevTools;
 
-const POLICY: &str = r#"
-(version 1)
-(deny default)
-(deny file-read* (with errno 2))
-(allow process-fork sysctl-read)
-(allow signal (target self))
-; Resolve /etc/hosts through the system symlink without DNS access.
-(allow file-read-metadata (literal "/etc") (literal "/private/etc"))
-(allow file-read-metadata (literal "/private") (literal "/private/tmp") (literal (param "ROOT")))
-(allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/urandom")
-    (literal "/dev/random") (literal "/private/var/select/sh")
-    (literal "/private/etc/localtime") (literal "/private/etc/hosts")
-    (subpath "/usr/share") (subpath (param "WORK")) (subpath (param "SCRATCH")))
-(allow file-read* file-map-executable (subpath "/usr/lib") (subpath "/System"))
-(allow file-read* file-map-executable process-exec (subpath "/bin") (subpath "/usr/bin"))
-(allow file-write-data (literal "/dev/null"))
-(allow file-write* (subpath (param "HOME")) (subpath (param "TMP")))
-"#;
-
 // Seatbelt's localhost rule permits access to other loopback services on this
 // Mac. On Darwin it can also match a wildcard bind. Disclose both at approval.
 const SOCKETS: &str = r#"
@@ -85,7 +66,7 @@ pub(super) fn run(
     parameter(&mut cmd, "SCRATCH", scratch)?;
     parameter(&mut cmd, "HOME", &home)?;
     parameter(&mut cmd, "TMP", &tmp)?;
-    let mut policy = POLICY.to_owned();
+    let mut policy = include_str!("offline.sb").to_owned();
     policy.push_str(match mode {
         Mode::Sockets => SOCKETS,
         Mode::Pty => PTY,

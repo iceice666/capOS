@@ -142,6 +142,13 @@ macos-codex-tools:
         cargo test -p capos --test codex_profile git_preferences_only_reach_an_approved_opt_in_session -- --ignored --exact && \
         cargo test -p capos --test codex_profile history_ -- --ignored --test-threads=1
 
+# Exercise both direnv hooks and actual Seatbelt sessions on the host.
+[macos]
+macos-shell:
+    cargo build --locked -p capos
+    python3 probes/check-shell-hooks.py "{{env("CARGO_TARGET_DIR", "target")}}/debug/capos"
+    CAPOS_CODEX_TOOLS="$HOME/.config/capos/codex-tools" cargo test -p capos --test codex_profile interactive_shell_ -- --include-ignored
+
 # Exercise separate PTY and socket sandboxes with the macos-codex-prepare outputs.
 [macos]
 macos-socket-tests:
