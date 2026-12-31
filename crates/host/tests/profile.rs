@@ -213,6 +213,198 @@ fn policy_denies_ambiguous_or_broader_requests() {
     rejected(f.cli().arg("activate").output().unwrap(), "non-symlink");
 }
 
+const HTTPS_POLICY: &str = r#"
+[apps.show.https]
+name = "registry"
+url = "https://Packages.example.org:443/pkg"
+methods = ["GET", "HEAD"]
+"#;
+
+const HTTPS_REQUEST: &str = r#"
+[apps.show.https]
+name = "registry"
+prefix = "/pkg/public"
+methods = ["GET"]
+"#;
+
+impl Fixture {
+    fn https() -> Self {
+        let f = Self::new();
+        let path = f.private.join("catalog.toml");
+        let policy = fs::read_to_string(&path).unwrap() + HTTPS_POLICY;
+        // Same catalog ceiling, but only one app requests network access.
+        let other = policy[policy.find("[apps.show]").unwrap()..].replace("show", "local");
+        fs::write(path, policy + &other).unwrap();
+        fs::write(
+            f.root.join("capos.toml"),
+            format!(
+                "{PROJECT}{HTTPS_REQUEST}{}",
+                PROJECT.replace("show", "local")
+            ),
+        )
+        .unwrap();
+        f
+    }
+}
+
+#[test]
+fn app_https_plan_discloses_only_the_requested_scope_for_each_app() {
+    let f = Fixture::https();
+    let plan = f.ok(&["plan", "--app", "local"]);
+    let (local, show) = plan.split_once("show as profile-show").unwrap();
+    assert!(local.contains("local as profile-local") && local.contains("  offline"));
+    assert!(!local.contains("https://"));
+    assert!(show.contains("read-only"));
+    assert!(show.contains("registry: destination https://packages.example.org/pkg/public/ [GET]"));
+    assert!(show.contains("send readable data") && show.contains("URLs and headers"));
+    assert!(!show.contains("  offline"));
+}
+
+#[test]
+fn app_https_plan_rejects_unknown_or_broader_permissions() {
+    let f = Fixture::new();
+    let path = f.private.join("catalog.toml");
+    let base = fs::read_to_string(&path)
+        .unwrap()
+        .replace(r#"access = "scratch""#, r#"access = "review""#);
+    let project = f.root.join("capos.toml");
+    let request = format!("{PROJECT}{HTTPS_REQUEST}");
+    fs::write(&project, &request).unwrap();
+    rejected(
+        f.cli().arg("plan").output().unwrap(),
+        "not granted by catalog",
+    );
+    for (policy, why) in [
+        (HTTPS_POLICY.replace("https://", "http://"), "HTTPS URL"),
+        (HTTPS_POLICY.replace("HEAD", "POST"), "GET and HEAD"),
+        (HTTPS_POLICY.replace("GET", "HEAD"), "methods or prefix"),
+        (HTTPS_POLICY.replace("/pkg", "/pkg?secret"), "HTTPS URL"),
+        (HTTPS_POLICY.replace(":443", ":invalid"), "HTTPS URL"),
+        (HTTPS_POLICY.replace(":443", ":99999"), "HTTPS URL"),
+        (
+            HTTPS_POLICY.replace("Packages", "user@Packages"),
+            "HTTPS URL",
+        ),
+    ] {
+        fs::write(&path, format!("{base}{policy}")).unwrap();
+        rejected(f.cli().arg("plan").output().unwrap(), why);
+    }
+    fs::write(path, format!("{base}{HTTPS_POLICY}")).unwrap();
+    for (bad, why) in [
+        (request.replace("registry", "unknown"), "destination name"),
+        (request.replace("GET", "POST"), "GET and HEAD"),
+        (request.replace("\"GET\"", ""), "methods or prefix"),
+        (request.replace("pkg/public", "pkgs"), "methods or prefix"),
+        (request.replace("public", "../secret"), "methods or prefix"),
+        (request.replace("public", "a%2fb"), "methods or prefix"),
+        (
+            request.replace("public", "public?secret"),
+            "without a query",
+        ),
+        (request.replace("\"ro\"", "\"scratch\""), "read-only"),
+        (request.replace("\"ro\"", "\"review\""), "read-only"),
+        (format!("{request}ca = '/tmp/cert'"), "unknown field"),
+        (
+            format!("{request}url = 'https://other.example'"),
+            "unknown field",
+        ),
+    ] {
+        fs::write(&project, bad).unwrap();
+        rejected(f.cli().arg("plan").output().unwrap(), why);
+    }
+}
+
+#[test]
+fn app_https_requires_current_approval_and_rejects_even_one_batch_step() {
+    let f = Fixture::https();
+    let wrapper = f.approve();
+    for steps in [vec!["--step", "[]"], vec!["--step", "[]", "--step", "[]"]] {
+        rejected(
+            f.cli()
+                .args(["batch", "--app", "show"])
+                .args(steps)
+                .output()
+                .unwrap(),
+            "batch requires an offline app",
+        );
+    }
+    let check = |why| {
+        rejected(
+            f.cli().args(["exec", "--app", "show"]).output().unwrap(),
+            why,
+        );
+        rejected(
+            Command::new(&wrapper)
+                .current_dir(&f.root)
+                .output()
+                .unwrap(),
+            why,
+        );
+    };
+    for (file, from, to) in [
+        (f.root.join("capos.toml"), "/pkg/public", "/pkg"),
+        (f.private.join("catalog.toml"), "Packages", "Other"),
+    ] {
+        let contents = fs::read_to_string(&file).unwrap();
+        fs::write(&file, contents.replace(from, to)).unwrap();
+        check("stale");
+        fs::write(file, contents).unwrap();
+    }
+    f.ok(&["revoke"]);
+    check("not approved");
+    f.approve();
+    rejected(
+        Command::new(wrapper).current_dir(&f.root).output().unwrap(),
+        "inactive wrapper",
+    );
+}
+
+#[test]
+fn app_https_only_supplies_the_proxy_to_the_selected_app_and_its_wrapper() {
+    let f = Fixture::https();
+    let helper = f.private.join("helper");
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+set -eu
+proxy=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --control) control=$2 ;;
+        --proxy-socket) proxy=$2 ;;
+    esac
+    shift
+done
+if [ -n "$proxy" ]; then
+    test -S "$proxy" && test -s "$control/ca.pem" || exit 1
+    echo https > "$control/stdout"
+else
+    test ! -e "$control/ca.pem"
+    echo offline > "$control/stdout"
+fi
+echo 0 > "$control/exit"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let policy = f.private.join("catalog.toml");
+    let catalog = fs::read_to_string(&policy).unwrap().replace(
+        "helper = \"/bin/sh\"",
+        &format!("helper = \"{}\"", helper.display()),
+    );
+    fs::write(policy, catalog).unwrap();
+    let wrapper = f.approve();
+    assert_eq!(f.ok(&["exec", "--app", "show"]), "https");
+    assert_eq!(f.ok(&["exec", "--app", "local"]), "offline");
+    let out = Command::new(wrapper).current_dir(&f.root).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"https\n");
+    assert_eq!(
+        f.ok(&["batch", "--app", "local", "--step", "[]"]),
+        "offline"
+    );
+}
+
 #[test]
 fn cargo_cache_requires_both_grants_and_pins_the_compiler() {
     let f = Fixture::new();

@@ -379,6 +379,59 @@ fn the_vm_reaches_the_network_only_through_its_destinations() {
 }
 
 #[test]
+fn app_https_checks_each_request_and_drops_the_proxy_on_the_next_boot() {
+    let Some(executor) = executor() else { return };
+    let registry = Upstream::https();
+    let other = Upstream::https();
+    // Only the test handler trusts this local server's CA.
+    let catalog = registry.destination("/pkg", &["GET", "HEAD"]);
+    let lookup = catalog.restrict(&["GET".into()], "/pkg/public").unwrap();
+    let script = format!(
+        r#"set -e
+        status() {{ curl -s -m 10 -o /dev/null -w '%{{http_code}}\n' "$@"; }}
+        status {url}/pkg/public
+        status {url}/pkg/public/sub
+        status -I {url}/pkg/public
+        status -X POST {url}/pkg/public
+        status {url}/pkg/publicity
+        curl -s -m 10 -o /dev/null -w '%{{http_connect}}\n' {other}/pkg/public || :
+        "#,
+        url = registry.origin,
+        other = other.origin,
+    );
+    let result = shell(&executor, &script, destinations(&[("registry", lookup)])).unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.stdout, "200\n200\n403\n403\n403\n403\n");
+    assert_eq!(registry.seen(), ["GET /pkg/public", "GET /pkg/public/sub"]);
+    assert!(other.seen().is_empty());
+
+    let result = shell(
+        &executor,
+        r#"test -z "$HTTPS_PROXY$https_proxy$CURL_CA_BUNDLE" && test ! -e /ctl/ca.pem"#,
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, 0);
+
+    let lookup = catalog.restrict(&["GET".into()], "/pkg").unwrap();
+    let script = format!(
+        "curl -s -L -m 10 -o /dev/null -w '%{{http_code}}' {}/pkg/redirect",
+        registry.origin
+    );
+    let result = shell(&executor, &script, destinations(&[("registry", lookup)])).unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.stdout, "403");
+    assert_eq!(
+        registry.seen(),
+        [
+            "GET /pkg/public",
+            "GET /pkg/public/sub",
+            "GET /pkg/redirect"
+        ]
+    );
+}
+
+#[test]
 fn granting_https_does_not_open_direct_sockets_or_other_vsock_ports() {
     let Some(executor) = executor() else { return };
     let upstream = Upstream::https();

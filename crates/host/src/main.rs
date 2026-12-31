@@ -143,7 +143,7 @@ enum Command {
     /// Delete a saved change set without touching its workspace.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Discard { id: String },
-    /// Run an approved app repeatedly in one offline VM, stopping on failure.
+    /// Run an approved offline app in one VM. HTTPS apps cannot use batch.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Batch {
         #[arg(long)]
@@ -159,9 +159,9 @@ enum Command {
         #[command(flatten)]
         limits: Limits,
     },
-    /// Run a Linux command offline in a fresh microVM, starting in /work.
+    /// Run a Linux command in a fresh offline microVM or invoke an approved app.
     Exec {
-        /// Run an approved project app with its catalog entry and workspace.
+        /// Use the approved app's entry, workspace and optional HTTPS destination.
         #[arg(long, conflicts_with_all = ["workspaces", "scratch", "review", "pipe", "tty"])]
         app: Option<String>,
         #[arg(long, requires = "app")]
@@ -408,7 +408,12 @@ fn real_main() -> Result<ExitCode> {
                     Ok(args)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            profile::Profile::load(cli.config_dir, project)?.run(&app, None, steps, limits, defer)
+            profile::Profile::load(cli.config_dir, project)?.run(
+                &app,
+                profile::Invocation::Batch(steps),
+                limits,
+                defer,
+            )
         }
         Command::Exec {
             app,
@@ -431,7 +436,12 @@ fn real_main() -> Result<ExitCode> {
                     cli.config_dir,
                     project.unwrap_or_else(|| ".".into()),
                 )?
-                .run(&name, profile, vec![argv], limits, defer);
+                .run(
+                    &name,
+                    profile::Invocation::Exec { profile, argv },
+                    limits,
+                    defer,
+                );
                 #[cfg(not(any(
                     target_os = "linux",
                     all(target_os = "macos", target_arch = "aarch64")
@@ -569,6 +579,53 @@ fn real_main() -> Result<ExitCode> {
     }
 }
 
+// Arguments and HTTP error details can contain secrets, including the
+// full URL. Keep the request result category but omit request details.
+fn vm_audit_line(entry: &runtime::AuditEntry) -> String {
+    use capos::handlers::review::shown_name;
+    let outcome = match entry.operation {
+        "request from exec" | "response to exec" => {
+            let category = entry.outcome.split(':').next().unwrap_or_default();
+            match category {
+                "ok"
+                | "denied"
+                | "rejected"
+                | "not found"
+                | "cut short"
+                | "still pending when execution ended" => category,
+                _ => "failed",
+            }
+        }
+        _ => &entry.outcome,
+    };
+    format!(
+        "{} on {}: {}",
+        entry.operation,
+        shown_name(&entry.capability),
+        shown_name(outcome)
+    )
+}
+
+#[test]
+fn app_https_audit_omits_private_request_and_error_details() {
+    let mut entry = runtime::AuditEntry {
+        capability: "destination https://example.org/pkg/ [GET]".into(),
+        operation: "request from exec",
+        detail: "GET /pkg?private (0 bytes)".into(),
+        outcome: "denied: path /pkg?private".into(),
+    };
+    assert_eq!(
+        vm_audit_line(&entry),
+        "request from exec on destination https://example.org/pkg/ [GET]: denied"
+    );
+    entry.operation = "response to exec";
+    entry.outcome = "cut short: private".into();
+    assert_eq!(
+        vm_audit_line(&entry),
+        "response to exec on destination https://example.org/pkg/ [GET]: cut short"
+    );
+}
+
 fn execute_vm(
     executor: &dyn capos::handlers::Executor,
     argv: &[String],
@@ -577,14 +634,7 @@ fn execute_vm(
     let mut audit = Vec::new();
     let result = runtime::execute(executor, argv, grants, &mut audit);
     for entry in audit {
-        // Command arguments can contain secrets.
-        writeln!(
-            std::io::stderr().lock(),
-            "{} on {}: {}",
-            entry.operation,
-            capos::handlers::review::shown_name(&entry.capability),
-            capos::handlers::review::shown_name(&entry.outcome)
-        )?;
+        writeln!(std::io::stderr().lock(), "{}", vm_audit_line(&entry))?;
     }
     let result = result?;
     for refusal in &result.refused {

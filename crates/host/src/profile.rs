@@ -12,8 +12,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt as _};
 use capos::handlers::fs::{DirWorkspace, ReadOnly};
+use capos::handlers::net::{HttpDestination, Scope};
 use capos::handlers::vm::{VmConfig, VmExecutor, reviewed_grant};
-use capos::handlers::{Handler, Workspace};
+use capos::handlers::{Destination, Handler, Workspace};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -54,6 +55,75 @@ struct Tool {
     environment: Vec<String>,
     #[serde(default)]
     cargo_cache: bool,
+    https: Option<HttpsPolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpsPolicy {
+    name: String,
+    url: String,
+    methods: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpsRequest {
+    name: String,
+    prefix: String,
+    methods: Vec<String>,
+}
+
+impl HttpsRequest {
+    fn resolve(self, tool: &Tool, mode: Mode) -> Result<(String, Arc<dyn Destination>)> {
+        let policy = tool
+            .https
+            .as_ref()
+            .context("HTTPS not granted by catalog")?;
+        ensure!(mode == Mode::Ro, "HTTPS requires a read-only workspace");
+        ensure!(
+            name(&self.name) && self.name == policy.name && self.name != tool.workspace,
+            "unknown or conflicting HTTPS destination name"
+        );
+        let url = policy
+            .url
+            .parse::<ureq::http::Uri>()
+            .context("invalid catalog HTTPS URL")?;
+        let authority = url.authority().context("missing catalog HTTPS authority")?;
+        // Uri accepts non-numeric ports. Require the same host[:port]
+        // spelling the proxy will use when matching a CONNECT request.
+        let host = authority.host();
+        ensure!(
+            url.scheme_str() == Some("https")
+                && !host.is_empty()
+                && (authority.as_str() == host
+                    || authority.port_u16().is_some_and(
+                        |port| port != 0 && authority.as_str() == format!("{host}:{port}")
+                    ))
+                && url.query().is_none()
+                && policy.url.is_ascii(),
+            "expected a catalog HTTPS URL with a plain host[:port] and no query"
+        );
+        ensure!(
+            policy
+                .methods
+                .iter()
+                .chain(&self.methods)
+                .all(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD")),
+            "HTTPS only supports GET and HEAD"
+        );
+        ensure!(
+            self.prefix.starts_with('/') && self.prefix.is_ascii() && !self.prefix.contains('?'),
+            "expected an absolute HTTPS path prefix without a query"
+        );
+        let methods: Vec<_> = policy.methods.iter().map(String::as_str).collect();
+        let scope = Scope::new(&policy.url, &methods)
+            .map_err(|_| anyhow!("invalid catalog HTTPS scope"))?;
+        let destination = HttpDestination::new(scope)
+            .restrict(&self.methods, &self.prefix)
+            .map_err(|_| anyhow!("invalid HTTPS methods or prefix outside catalog scope"))?;
+        Ok((self.name, destination))
+    }
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -121,6 +191,7 @@ struct Request {
     environment: Vec<String>,
     #[serde(default)]
     cargo_cache: bool,
+    https: Option<HttpsRequest>,
 }
 
 struct App {
@@ -129,6 +200,15 @@ struct App {
     grant: DirWorkspace,
     lang: bool,
     cargo_cache: bool,
+    https: Option<(String, Arc<dyn Destination>)>,
+}
+
+pub enum Invocation {
+    Exec {
+        profile: Option<String>,
+        argv: Vec<String>,
+    },
+    Batch(Vec<Vec<String>>),
 }
 
 pub struct Profile {
@@ -398,6 +478,11 @@ impl Profile {
                 );
                 trusted(&mut hash, &root, &tool.rootfs.join("bin/rustc"), false)?;
             }
+            let https = request
+                .https
+                .map(|https| https.resolve(&tool, mode))
+                .transpose()
+                .with_context(|| format!("{id}: invalid HTTPS request"))?;
             let grant = DirWorkspace::project_child(&directory, &root, &tool.workspace)
                 .with_context(|| {
                     format!("{id}: workspace must be a direct, non-symlink directory")
@@ -411,6 +496,7 @@ impl Profile {
                     grant,
                     lang: !request.environment.is_empty(),
                     cargo_cache: request.cargo_cache,
+                    https,
                 },
             );
         }
@@ -472,7 +558,7 @@ impl Profile {
         println!("project {:?}", self.root);
         if let Some((helper, libkrun)) = &self.runtime {
             println!("helper {helper:?}\nlibkrun {libkrun:?}");
-            println!("offline | 2 CPUs | 4096 MiB | 600 s | 512 MiB control limit");
+            println!("2 CPUs | 4096 MiB | 600 s | 512 MiB control limit");
         }
         for (id, app) in &self.apps {
             let tool = &app.tool;
@@ -491,6 +577,17 @@ impl Profile {
                 },
                 if app.lang { "LANG" } else { "none" }
             );
+            if let Some((name, destination)) = &app.https {
+                println!(
+                    "  {name}: {} (prefix itself and subpaths)",
+                    destination.describe()
+                );
+                println!(
+                    "  WARNING: this app can send readable data to this service through URLs and headers."
+                );
+            } else {
+                println!("  offline");
+            }
             if app.cargo_cache {
                 println!(
                     "  private Cargo target cache: executable guest data, 64 MiB, 1 hour, exact inputs only"
@@ -650,12 +747,23 @@ impl Profile {
     pub fn run(
         mut self,
         name: &str,
-        profile: Option<String>,
-        steps: Vec<Vec<String>>,
+        invocation_kind: Invocation,
         limits: Limits,
         defer: bool,
     ) -> Result<ExitCode> {
-        let token = self.check_activation(profile.as_deref())?;
+        let (token, steps) = match invocation_kind {
+            Invocation::Exec { profile, argv } => {
+                (self.check_activation(profile.as_deref())?, vec![argv])
+            }
+            Invocation::Batch(steps) => {
+                let token = self.check_activation(None)?;
+                ensure!(
+                    !self.apps.get(name).is_some_and(|app| app.https.is_some()),
+                    "batch requires an offline app"
+                );
+                (token, steps)
+            }
+        };
         ensure!(!steps.is_empty(), "missing app invocation");
         for (index, args) in steps.iter().enumerate() {
             self.app(name, args)
@@ -708,6 +816,9 @@ impl Profile {
         };
         let mut argv = invocation(&tool, app.lang, steps)?;
         let mut grants = vec![(tool.workspace, Handler::Workspace(workspace))];
+        if let Some((name, destination)) = app.https {
+            grants.push((name, Handler::Destination(destination)));
+        }
         let cache = if let Some(baseline) = snapshot {
             let cache = cache::Cache::prepare(
                 &self.config,

@@ -1,6 +1,6 @@
 # capOS 作為通用執行環境
 
-研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的即時與延後審閱回寫、離線 Cargo 建置和兩階段 npm 建置。離線 app 授權與啟用已可使用，持久 session 仍是提案。
+研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的即時與延後審閱回寫、離線 Cargo 建置和兩階段 npm 建置。專案 app 預設離線，可逐一核准受限的 HTTPS 目的地，持久 session 仍是提案。
 
 若要在隔離環境使用 Claude Code，請參考[只開放 Messages 推論](claude-code.md)。可先用 `target/capos claude --check` 進行離線驗證。
 
@@ -184,6 +184,53 @@ src = "review"
 
 `access` 上限由低到高是 `ro`、`scratch`、`review`。審閱回寫仍需另外在終端核准。參數模式 `none`（預設）拒絕所有參數，`paths` 僅允許不以短橫線開頭且不含上層目錄的相對路徑，`any` 逐項轉送任意參數。參數檢查不限制工具在 VM 中啟動子程序。環境變數目前只支援雙方明列的 `LANG`。工具名稱、命令名稱及目錄名稱須以小寫英文字母開頭，最多 64 個字元，另可使用數字、點、底線與短橫線。
 
+### 只讓指定 app 使用 HTTPS
+
+每個 VM app 預設離線。若要讓 `lookup` 查詢套件版本，先在私人 catalog 選定包含 `/bin/curl` 的可信映像，並設定一個 HTTPS 目的地。請換成實際的映像路徑和服務網址。保留前例的 `helper` 與 `libkrun`。
+
+```toml
+# 加入私人 catalog.toml
+[apps.lookup]
+command = "project-lookup"
+rootfs = "/opt/capos/target/guest-rootfs"
+entry = "/bin/curl"
+workspace = "public"
+access = "ro"
+arguments = "any"
+
+[apps.lookup.https]
+name = "registry"
+url = "https://packages.example.org/pkg"
+methods = ["GET", "HEAD"]
+```
+
+在專案根目錄建立 `public/`，只放可以分享的檔案。專案可以引用同名目的地，並將方法和路徑縮小到實際需要的範圍。
+
+```toml
+# 加入專案 capos.toml
+[apps.lookup]
+cwd = "public"
+workspace = { public = "ro" }
+
+[apps.lookup.https]
+name = "registry"
+prefix = "/pkg/public"
+methods = ["GET"]
+```
+
+執行 `capos plan`。在 `lookup` 下核對唯讀工作區、`registry` 的網址與 `[GET]`，其他未請求 HTTPS 的 VM app 會各自顯示 `offline`。按[手動啟用](#手動啟用)核准整份計畫後，可執行下列命令。啟用 wrapper 後也可用 `project-lookup` 傳入相同參數。
+
+```sh
+capos exec --app lookup -- --fail https://packages.example.org/pkg/public/demo
+```
+
+**程式及其子程序能把讀到的資料送往獲准服務，即使只允許 GET，也能透過 URL 和標頭傳送。** 範例允許任意 curl 參數，請一併審查輸入目錄與服務。主機執行紀錄只顯示目的地範圍及請求結果類別，工具自行輸出的內容仍可能含敏感資料。
+
+- 每個 app 限一個 HTTPS 目的地，只支援 `GET`、`HEAD` 和 `ro` 工作區。目的地名稱沿用工具名稱規則，須與工作區名稱不同。專案不能設定服務網址、CA 或主機憑證。
+- URL 和前綴使用 ASCII，不含查詢字串或片段。`prefix` 從 `/` 開始，按完整路徑段比對。上例允許 `/pkg/public` 本身和子路徑，拒絕 `/pkg/publicity`、其他來源、`HEAD` 和 `POST`。重新導向後的每個請求都須重新通過主機代理檢查。
+- 只有私人 catalog 設定 HTTPS 時，app 仍離線。未使用 `--app` 的直接 `exec` 也維持離線。`batch` 只接受離線 app，即使只有一步也一樣。
+- 變更任一份設定後須重新核准。撤權會阻止後續啟動，已啟動的 VM 保留當次授權直到結束，已送出的請求無法撤回。
+
 ### 同一個 app 的批次執行
 
 `capos batch` 讓已核准的同一個 app 在一次開機內依序執行。每個 `--step` 是一個 JSON 字串陣列，只包含該次呼叫的參數。空陣列 `[]` 表示無參數。以本頁的 `fmt` 和下節的 `build` 設定為例，先核准對應專案再執行。
@@ -255,14 +302,14 @@ capos revoke
 
 即時審閱與延後套用都會在終端確認後重查原核准。若在等待確認時從另一個終端撤權，即使再核准相同設定，舊程序也無法寫回。延後審閱的變更集仍會保留，但失去原核准後無法再預覽或套用。
 
-此版 app 固定離線，不能另外傳入工作區、管線、互動式終端或網路授權。可用 `exec` 的資源選項進一步縮小預設上限。下表保留後續設計方向。
+執行 app 時不能另外傳入工作區、管線、互動式終端或網路授權。可用 `exec` 的資源選項進一步縮小預設上限。下表保留後續設計方向。
 
 | 維度 | 合併規則 |
 | --- | --- |
 | 身分 | 固定 image、入口與 backend 必須匹配。專案不能指定 host 路徑、動態函式庫、Nix expression 或憑證來源。需留意目前 VmConfig::from_env 接受 CAPOS_LIBKRUN 和 CAPOS_ROOTFS，正式 profile 應由可信設定解析 |
 | 工作區 | 依使用者授予的目錄 handle 取得子目錄，拒絕越界與重疊別名。cwd 只解析到已授予的 guest 目錄。第一版採單一 workspace |
 | 寫入 | 分開表示可讀範圍、guest 可寫層、允許匯出範圍及核准義務。ro 無可寫層，scratch 用後丟棄，review 需核准。任何要求核准的層都保留，首版不開直接回寫 |
-| 網路 | 引用使用者命名的 destination。依 [Scope](../crates/host/src/handlers/net.rs) 比對完整 origin、方法交集與有路徑段邊界的較窄前綴。不同 origin 或不相交路徑無權限。憑證只附加在指定 scope，專案不能自行選取 secret |
+| 網路 | 引用使用者命名的 destination。依 [Scope](../crates/host/src/handlers/net.rs) 比對完整 origin、方法子集與有路徑段邊界的前綴。請求超出 catalog 上限時拒絕整份計畫。VM app 不提供主機憑證注入 |
 | 環境及資源 | 僅傳遞明列且獲准的變數，保留 PATH、HOME、代理、CA 與 loader 設定給 runtime 管理。記憶體、時間、輸出和暫存配額取最小上限 |
 
 明確要求卻無法提供的能力在啟動前報錯，列出是哪一層限制。即使 plan 通過，實際效果仍須經 handler 或由後端強制限制。原生程式可在 VM 內啟動其他程式，應假設整棵程序樹都能使用已授予的能力。

@@ -2,9 +2,9 @@
 
 **目標**是讓開發者用同一份 `capos plan` 核對工具可讀的目錄和可連線的服務。例如，查詢套件版本的 app 可向指定 registry 送出 GET，負責建置的 app 繼續離線。
 
-目前 [專案 app](../crates/host/src/profile.rs) 固定離線。[npm-build](../crates/host/src/npm.rs) 已示範由主機限制 registry 的做法。這一輪把同一套目的地檢查用在已核准的 VM app，保留既有專案的離線預設。
+[專案 app](../crates/host/src/profile.rs) 預設離線，核准後由主機限制 HTTPS 目的地。完整設定和操作步驟見[專案工具文件](../docs/general-purpose-execution.md#只讓指定-app-使用-https)。Linux KVM 和 Apple Silicon 實機驗收尚未完成。
 
-## 提議的設定
+## 設定
 
 以下片段加到已設定好 runtime、入口與工作區的 `lookup` app。私人 catalog 定義目的地上限，專案只可引用名稱、縮小方法集合與路徑範圍。
 
@@ -46,3 +46,18 @@ methods = ["GET"]
 | 同一專案交替執行連網與離線 app | 每次開機都重新組合授權。離線 app 無法沿用前一次的連線或代理設定。 |
 
 完成前在 [M1](linux-kvm-validation.md) 的 Linux 驗收入口及 Apple Silicon 的 `just macos-vm-test` 都跑過實機案例，更新 [專案工具文件](../docs/general-purpose-execution.md#專案工具與授權)。首版不新增憑證注入、任意 TCP、逐次互動核准或連網回寫，也不改變既有 AI 客戶端和 npm 的權限。
+
+## 驗收紀錄
+
+2026-12-31 在 Apple Silicon macOS 的 capOS 沙箱使用 Rust 1.101.0。測試用臨時專案和本機 HTTPS 服務，全程未連外。
+
+| 檢查 | 結果 |
+| --- | --- |
+| `just check` | 格式、工作區及 Wasm guest 的 Clippy 通過 |
+| `cargo test -p capos --lib handlers::net::tests` | 6 項通過，涵蓋來源、方法與前綴限制 |
+| `cargo test -p capos --bin capos app_https` | 1 項通過，主機診斷省略查詢字串與錯誤細節 |
+| [profile](../crates/host/tests/profile.rs) | 一般沙箱 8 項通過，涵蓋設定、核准、撤權及單步和多步批次拒絕。獨立 socket 沙箱另有 1 項通過，模擬 helper 驗證單次呼叫、wrapper 與離線 app 取得的代理及 CA。未執行既有的 2 項 PTY 審閱測試 |
+| `cargo test -p capos --test proxy -- --test-threads=1` | 獨立 socket 沙箱 17 項通過。測試服務收到前綴與子路徑的 GET，拒絕的請求及重新導向後的越界請求均未到達 |
+| `cargo test -p capos --test vm app_https -- --nocapture` | 1 項跳過，缺少 `CAPOS_LIBKRUN`，沒有啟動 VM |
+
+目前已分別驗證 CLI 到 helper 的授權傳遞，以及主機代理到本機服務的請求。仍須在具備映像、libkrun 和虛擬化權限的 Apple Silicon 與 Linux KVM 主機完成實機驗收。

@@ -235,6 +235,65 @@ fn tls_is_opened_at_the_proxy_so_each_request_inside_is_checked() {
 }
 
 #[test]
+fn app_https_restricted_handler_filters_requests_before_the_upstream() {
+    let registry = Upstream::https();
+    let other = Upstream::https();
+    let catalog = registry.destination("/pkg", &["GET", "HEAD"]);
+    let lookup = catalog.restrict(&["GET".into()], "/pkg/public").unwrap();
+    let (_dir, server) = proxy(vec![lookup]);
+    let pem = server.authority_pem();
+    assert!(
+        tunnel(&server, authority_of(&other.origin), pem)
+            .unwrap_err()
+            .starts_with("403")
+    );
+    let mut tls = tunnel(&server, authority_of(&registry.origin), pem).unwrap();
+    for (method, path, status) in [
+        ("GET", "/pkg/public", 200),
+        ("GET", "/pkg/public/sub", 200),
+        ("HEAD", "/pkg/public", 403),
+        ("POST", "/pkg/public", 403),
+        ("GET", "/pkg/publicity", 403),
+        ("GET", "/pkg/redirect", 403),
+    ] {
+        let reply = ask(
+            &mut tls,
+            &format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"),
+        );
+        assert_eq!(reply.status, status, "{method} {path}");
+    }
+    assert_eq!(registry.seen(), ["GET /pkg/public", "GET /pkg/public/sub"]);
+    assert!(other.seen().is_empty());
+
+    let lookup = catalog.restrict(&["GET".into()], "/pkg").unwrap();
+    let (_dir, server) = proxy(vec![lookup]);
+    let mut tls = tunnel(
+        &server,
+        authority_of(&registry.origin),
+        server.authority_pem(),
+    )
+    .unwrap();
+    let redirect = ask(
+        &mut tls,
+        "GET /pkg/redirect HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(redirect.status, 302);
+    assert!(redirect.head.contains("location: /secret"));
+    assert_eq!(
+        ask(&mut tls, "GET /secret HTTP/1.1\r\nHost: localhost\r\n\r\n").status,
+        403
+    );
+    assert_eq!(
+        registry.seen(),
+        [
+            "GET /pkg/public",
+            "GET /pkg/public/sub",
+            "GET /pkg/redirect"
+        ]
+    );
+}
+
+#[test]
 fn a_tunnel_opens_only_to_an_origin_that_was_granted() {
     let web = Upstream::http();
     let secure = Upstream::https();
