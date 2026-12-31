@@ -21,9 +21,9 @@ fn preview(config: &Path, time: u64, out: &mut dyn Write) -> Result<Vec<Entry>> 
         }
         match entry.record.age_at(time) {
             Age::Active(_) => continue,
-            Age::Future => writeln!(out, "keeping {}", entry.line(time))?,
+            Age::Future => writeln!(out, "keeping {}", entry.line(time, false))?,
             Age::Expired => {
-                writeln!(out, "{}", entry.line(time))?;
+                writeln!(out, "{}", entry.line(time, false))?;
                 bytes += entry.metadata.len();
                 candidates.push(entry);
             }

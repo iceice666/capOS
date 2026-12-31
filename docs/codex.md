@@ -49,7 +49,7 @@ profile = "review"
 
 **從舊設定升級時**，`codex = ["review"]` 和 `claude = ["read"]` 仍可選用基本 profile。若原本依賴私人 catalog 自動帶入的工具、偏好、提交匯出或測試權限，請將對應陣列改成表格，逐項列出需要的功能。先處理舊核准下待審閱的變更集，再更新設定並重新核准。
 
-本專案的 [capos.toml](../capos.toml) 選用 Codex 的 `review` 和 Claude 的 `read`，並為 Codex 請求開發工具、偏好、提交匯出及逐次核准的測試。請先[準備工具包](#在-codex-使用-flake-的開發工具)，再將以下設定加入專案外的私人 catalog。把兩個 `binary` 和工具包路徑改成可信的絕對路徑。請在離開專案後用 `command -v codex` 和 `command -v claude` 查詢原本的啟動程式。原生 profile 不需要 VM 映像、helper 或 libkrun。
+本專案的 [capos.toml](../capos.toml) 選用 Codex 的 `review` 和 Claude 的 `read`，並為 Codex 請求開發工具、偏好、提交匯出及逐次核准的測試。請先[準備工具包](#在-codex-使用-flake-的開發工具)，再將以下設定加入專案外的私人 catalog。把兩個 `binary` 和工具包路徑改成可信的絕對路徑。請在離開專案後用 `command -v codex` 和 `command -v claude` 查詢原本的啟動程式。原生 profile 不需要 VM 映像、helper 或 libkrun。如果使用本專案完整的 `capos.toml`，還需要加入 [shell 的私人設定](shell.md#1-準備主機與專案設定)。
 
 ```toml
 [codex.review]
@@ -81,11 +81,10 @@ tty = true
 
 互動式 Codex 預設連續閒置 3600 秒後停止。`idle_timeout` 只適用於 `tty = true`，單位為秒，必須是正整數。終端輸入、輸出及自動畫面更新都會重新計時，因此有持續輸出的程式可以一直執行。若需要固定總時限，可改用 `timeout`（1 到 600 秒），兩者不能並用。已明列 `timeout` 的 profile 保留原本的總時限。非互動模式和 profile 的 `--check` 預設執行上限仍為 600 秒。
 
-請用專案外安裝的 capos，例如 `~/.local/bin/capos`，執行以下命令。私人設定目錄須為 0700。先檢查 `plan` 列出的所有指令、專案路徑、登入方式和連線目的地，再將 `FINGERPRINT` 換成該份計畫的完整指紋。
+請用專案外安裝的 capos，例如 `~/.local/bin/capos`，執行以下命令。私人設定目錄須為 0700。可用 `capos plan` 預覽。執行 `capos approve` 時，請檢查列出的所有指令、專案路徑、登入方式和連線目的地，再輸入 `y` 核准。
 
 ```sh
-capos plan
-capos approve --fingerprint FINGERPRINT
+capos approve
 capos codex --profile review --check
 capos codex --profile review
 ```
@@ -115,7 +114,7 @@ claude '檢查最近改動'
 nix develop -c just macos-codex-prepare
 ```
 
-在[私人 catalog 範例](#用-profile-直接啟動)的 `[codex.review.tools]` 指定 `bundle` 和 `vendor` 的絕對路徑，再於專案的 `[codex]` 設定 `tools = true`。執行 `capos plan` 檢查工具包和原始碼的 Nix store 路徑，確認後用 `capos approve --fingerprint FINGERPRINT` 核准，再用 `direnv reload` 載入。
+在[私人 catalog 範例](#用-profile-直接啟動)的 `[codex.review.tools]` 指定 `bundle` 和 `vendor` 的絕對路徑，再於專案的 `[codex]` 設定 `tools = true`。執行 `capos plan` 檢查工具包和原始碼的 Nix store 路徑，確認後用 `capos approve` 核准，再用 `direnv reload` 載入。
 
 - 工具包從預設 devShell 的 `nativeBuildInputs`（含 `packages`）和 `buildInputs` 取得執行檔，另補 Git、Nix、編譯工具和 SDK。沙箱不會執行主機的 `shellHook`、匯入 direnv 環境變數或繼承主機 PATH。工具若依賴額外服務或 shell 設定，仍可能受限。
 - 在 Codex 直接跑 `just check`、`just guests` 或 `cargo test --locked -p capos-script`。Cargo 使用臨時 HOME 和獨立的 `CARGO_TARGET_DIR`，只能離線解析相依套件。沙箱可執行暫存建置產物。Nix 可執行 `nix-instantiate --parse flake.nix` 或 `nix eval --offline --expr '1+1'`，無法連線主機 daemon 或啟動 `nix develop`。
@@ -244,7 +243,7 @@ capos diff latest
 capos apply latest
 ```
 
-`list` 列出私人目錄中的變更集，`latest` 依目前所在專案選取。每次呼叫都會重新查找，若同時有多個工作階段，建議用 `capos diff ID` 和 `capos apply ID` 指定同一份變更。放棄單筆修改可用 `capos discard ID`，請將 `ID` 換成完整的 64 位十六進位值。
+`list` 列出私人目錄中的變更集，`latest` 依目前所在專案選取。每次呼叫都會重新查找，若同時有多個工作階段，建議用 `capos diff ID` 和 `capos apply ID` 指定同一份變更。這兩個指令都接受 `capos list` 顯示的 12 碼短 ID。若有多筆符合，請用 `capos list --full` 取得更長的 ID。放棄單筆修改時，`capos discard ID` 仍須使用完整的 64 碼 ID。
 
 變更集保存在專案外的私人目錄。第一次審閱會建立 `~/.config/capos`，既有目錄需屬於自己且權限為 0700。可用全域 `--config-dir` 指定既有的私人絕對路徑，後續動作須用同一目錄。變更集 24 小時內有效，過期後仍需主動丟棄。套用時會在終端審閱，純檔案模式可排除部分檔案。若可見的原始內容已變更，capOS 會拒絕套用。
 

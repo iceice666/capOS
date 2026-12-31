@@ -7,6 +7,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+use review::terminal;
+
 const PROJECT: &str = r#"[apps.show]
 cwd = "src"
 [apps.show.workspace]
@@ -105,6 +107,59 @@ fn rejected(out: Output, why: &str) {
         "{out:?}"
     );
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn interactive_approval_shows_the_whole_plan_and_requires_explicit_consent() {
+    let f = Fixture::https();
+    let plan = f.ok(&["plan", "--app", "local"]);
+    assert!(plan.contains("Approval  not approved") && plan.contains("capos approve"));
+    assert!(plan.contains("Approval covers the entire project"));
+    let fingerprint = plan
+        .lines()
+        .last()
+        .unwrap()
+        .strip_prefix("fingerprint ")
+        .unwrap();
+    assert_eq!(fingerprint.len(), 64);
+    assert!(f.ok(&["plan", "--full"]).ends_with(fingerprint));
+    rejected(
+        f.cli().arg("approve").output().unwrap(),
+        "requires a terminal",
+    );
+    rejected(
+        f.cli()
+            .args(["approve", "--fingerprint", &fingerprint[..12]])
+            .output()
+            .unwrap(),
+        "full fingerprint",
+    );
+
+    let confirm = |reply: &[u8], code| {
+        terminal::terminal_with(f.cli().arg("approve"), "[y/N]", reply, code, || {})
+    };
+    let log = confirm(b"\n", 2);
+    assert!(log.contains("approval cancelled"));
+    assert!(log.contains(&fingerprint[..12]) && !log.contains(fingerprint));
+    assert!(log.contains("local as profile-local") && log.contains("packages.example.org"));
+    rejected(f.cli().arg("activate").output().unwrap(), "not approved");
+    assert!(confirm(b"yes\n", 0).contains("Approved"));
+    assert!(f.ok(&["plan"]).contains("Approval  approved"));
+    let bin = f.ok(&["activate"]);
+    assert!(confirm(b"n\n", 2).contains("Reapproval invalidates"));
+    assert_eq!(f.ok(&["activate"]), bin);
+}
+
+#[test]
+fn interactive_approval_rechecks_the_plan_after_confirmation() {
+    let f = Fixture::new();
+    f.approve();
+    let log = terminal::terminal_with(f.cli().arg("approve"), "[y/N]", b"y\n", 2, || {
+        fs::write(f.root.join("capos.toml"), PROJECT.replace("ro", "scratch")).unwrap();
+    });
+    assert!(log.contains("changed since plan"), "{log}");
+    assert!(f.ok(&["plan"]).contains("Approval  stale"));
+    rejected(f.cli().arg("activate").output().unwrap(), "stale");
 }
 
 #[test]

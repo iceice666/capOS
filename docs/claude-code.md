@@ -185,7 +185,7 @@ target/capos diff "$id"
 target/capos apply "$id"
 ```
 
-其中 `id` 取自執行結束時的 `saved change set` 訊息。也可用 `target/capos discard "$id"` 丟棄。
+其中 `id` 取自執行結束時的 `saved change set` 訊息。若要丟棄，請從 `target/capos list --full` 取得完整 ID，再執行 `target/capos discard "$full_id"`。
 
 ## 網路邊界
 

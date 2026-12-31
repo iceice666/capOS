@@ -29,6 +29,9 @@ mod npm;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod profile;
 
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+const SHORT_ID_LEN: usize = 12;
+
 #[derive(Parser)]
 #[command(about = "Runs a program whose only way out is the handlers it is given")]
 struct Cli {
@@ -78,21 +81,26 @@ enum Command {
         #[arg(long)]
         control_mib: Option<u32>,
     },
-    /// Preview all requested tools and the fingerprint to approve.
+    /// Review all project permissions and the current approval status.
     Plan {
+        /// Show the full fingerprint (automatic when piping output).
+        #[arg(long)]
+        full: bool,
         #[arg(long, default_value = ".")]
         project: PathBuf,
+        /// Validate arguments for this app. Approval still covers the entire project.
         #[arg(long)]
         app: Option<String>,
         #[arg(last = true, requires = "app")]
         argv: Vec<String>,
     },
-    /// Authorize the exact configuration displayed by plan.
+    /// Review and approve the entire project interactively.
     Approve {
         #[arg(long, default_value = ".")]
         project: PathBuf,
+        /// Approve without prompting using the full fingerprint from plan --full.
         #[arg(long)]
-        fingerprint: String,
+        fingerprint: Option<String>,
     },
     /// Print the private PATH directory for an approved project.
     Activate {
@@ -117,7 +125,11 @@ enum Command {
     Codex(codex::Options),
     /// List saved change sets in the private directory, newest first.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-    List,
+    List {
+        /// Show full IDs for discard (automatic when piping output).
+        #[arg(long)]
+        full: bool,
+    },
     /// Preview expired change sets across all projects in the private directory.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Prune {
@@ -128,13 +140,13 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
-    /// Preview a change set by ID, or use "latest" in the current project.
+    /// Preview changes by ID, unique prefix (12+ hex digits) or "latest" in this project.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Diff { id: String },
     /// Review and apply a change set, including saved Git commits when available.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Apply {
-        /// A change set ID or "latest" in the current project.
+        /// A full ID, unique prefix (12+ hex digits) or "latest" in this project.
         id: String,
         /// Apply only the final file changes, discarding any saved history.
         #[arg(long, conflicts_with = "commits")]
@@ -143,7 +155,7 @@ enum Command {
         #[arg(long)]
         commits: bool,
     },
-    /// Delete a saved change set without touching its workspace.
+    /// Delete a saved change set by full ID from list --full.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Discard { id: String },
     /// Run an approved offline app in one VM. HTTPS apps cannot use batch.
@@ -344,14 +356,20 @@ fn real_main() -> Result<ExitCode> {
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::VmHelper { .. } => unreachable!("handled above"),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-        Command::Plan { project, app, argv } => {
-            profile::Profile::load(cli.config_dir, project)?.plan(app, &argv)
-        }
+        Command::Plan {
+            project,
+            app,
+            argv,
+            full,
+        } => profile::Profile::load(cli.config_dir, project)?.plan(app, &argv, full),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Approve {
             project,
             fingerprint,
-        } => profile::Profile::load(cli.config_dir, project)?.approve(&fingerprint),
+        } => match fingerprint {
+            Some(value) => profile::Profile::load(cli.config_dir, project)?.approve(&value),
+            None => profile::Profile::confirm(cli.config_dir, project),
+        },
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Activate { project } => {
             profile::Profile::load(cli.config_dir, project)?.activate()
@@ -371,7 +389,7 @@ fn real_main() -> Result<ExitCode> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         Command::Codex(options) => codex::run(cli.config_dir, options),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-        Command::List => changeset::list(cli.config_dir),
+        Command::List { full } => changeset::list(cli.config_dir, full),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Prune { confirm, .. } => changeset::prune(cli.config_dir, confirm),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]

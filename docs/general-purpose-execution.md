@@ -282,13 +282,15 @@ crate = "scratch"
 
 ### 手動啟用
 
-對不信任的 repo，從可信 shell 明確指定 `--project`，不要執行該 repo 的 `.envrc` 或 flake。先檢查計畫列出的所有 app、路徑和權限。即使提供 `--app` 驗證參數，核准範圍仍包含整份專案請求。請使用已核對的 fingerprint，不要自動核准新計畫。
+對不信任的 repo，從可信 shell 明確指定 `--project`，不要執行該 repo 的 `.envrc` 或 flake。先檢查計畫列出的所有 app、路徑和權限。即使提供 `--app` 驗證參數，核准範圍仍包含整份專案請求。`capos approve` 會在終端顯示整份計畫，輸入 `y` 或 `yes` 才會核准。若等待確認時設定變動，指紋比對失敗就會停止。
 
 ```sh
 capos plan --project ./sample --app fmt -- main.rs
-capos approve --project ./sample --fingerprint "$REVIEWED_FINGERPRINT"
+capos approve --project ./sample
 capos exec --project ./sample --app fmt -- main.rs
 ```
+
+`capos plan` 在終端顯示 12 碼計畫 ID 和目前核准狀態。`capos plan --full` 或將輸出導向檔案時，最後一行會列出完整指紋。非互動核准請用 `capos approve --project ./sample --fingerprint "$REVIEWED_FINGERPRINT"`，只傳入已審閱的完整指紋。請勿自動核准新計畫。
 
 在可信專案目錄中，也能用下列指令使用 wrapper。若 PATH 中已有同名命令，請在 catalog 調整 `command` 再重新核准。
 
@@ -334,10 +336,11 @@ capos list
 capos diff "$id"
 capos apply "$id"       # 需要互動終端
 # 或放棄這組修改
-capos discard "$id"
+capos list --full
+capos discard "$full_id"
 ```
 
-把 `id` 設為收據或 `capos list` 中的 64 位十六進位值。也可以進入目標工作區，在上例中為 `./src`，執行 `capos diff latest` 和 `capos apply latest`。`discard` 只接受完整 ID。
+把 `id` 設為收據或 `capos list` 中的變更集 ID。終端預設顯示 12 碼，重新導向時保留完整 64 碼。`diff` 和 `apply` 接受至少 12 碼的小寫十六進位前綴，必須在整個私人目錄中唯一。若有重複，請用 `capos list --full` 查看完整 ID。也可以進入目標工作區，在上例中為 `./src`，執行 `capos diff latest` 和 `capos apply latest`。`discard` 只接受完整 ID。
 
 私人目錄中的 `changes-<id>` 包含目標、基準摘要和完整匯出檔，可能含敏感內容。主機會驗證整份檔案的 SHA-256，重新解析匯出檔，並比對整棵工作區。專案工具還需保有同一次核准，撤銷後重新核准也不能沿用舊結果。終端確認後再查一次授權及工作區。
 

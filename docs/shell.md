@@ -31,7 +31,7 @@ auto_enter = true
 tools = true
 ```
 
-先在主機專案根目錄執行 `capos plan`。核對路徑、工具、`auto_enter=true` 和其餘權限。使用 fish 時也要確認計畫列出 `fish=true`。將 FINGERPRINT 換成完整指紋並執行 `capos approve --fingerprint FINGERPRINT`。此時可以先手動執行 `capos shell fish` 或 `capos shell zsh`。
+先在主機專案根目錄執行 `capos plan`。核對路徑、工具、`auto_enter=true` 和其餘權限。使用 fish 時也要確認計畫列出 `fish=true`。執行 `capos approve`，檢查計畫後輸入 `y`。此時可以先手動執行 `capos shell fish` 或 `capos shell zsh`。
 
 ## 2. 安裝 direnv 和 shell hook
 

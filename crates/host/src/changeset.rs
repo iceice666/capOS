@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::profile::{self, Profile};
+use crate::SHORT_ID_LEN;
 
 mod catalog;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -183,6 +184,7 @@ impl Receipt {
                     self.commits
                 );
             }
+            let id = display_id(id, err.is_terminal());
             let _ = writeln!(err, "\ncapos: saved change set {id}");
         }
     }
@@ -274,8 +276,16 @@ pub enum Action {
     Discard,
 }
 
+fn display_id(id: &str, short: bool) -> &str {
+    if short { &id[..SHORT_ID_LEN] } else { id }
+}
+
 fn valid_id(id: &str) -> bool {
-    id.len() == 64
+    id.len() == 64 && valid_prefix(id)
+}
+
+fn valid_prefix(id: &str) -> bool {
+    (SHORT_ID_LEN..=64).contains(&id.len())
         && id
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -332,12 +342,23 @@ pub(super) fn confirm_review(
 
 pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCode> {
     let latest = id == "latest" && !matches!(action, Action::Discard);
-    ensure!(latest || valid_id(&id), "invalid change set ID");
+    if matches!(action, Action::Discard) {
+        ensure!(
+            valid_id(&id),
+            "discard requires a full change set ID from capos list --full"
+        );
+    }
+    ensure!(
+        latest || valid_prefix(&id),
+        "invalid change set ID, use at least {SHORT_ID_LEN} lowercase hex digits"
+    );
     let config = profile::private_dir(config)?;
     let id = if latest {
         catalog::latest(&config, &std::env::current_dir()?.canonicalize()?)?
-    } else {
+    } else if valid_id(&id) {
         id
+    } else {
+        catalog::resolve_prefix(&config, &id)?
     };
     let path = config.join(format!("changes-{id}"));
     let mut file = open_set(&path)?;
@@ -377,7 +398,8 @@ pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCo
     archive.rewind()?;
     let changes = Changes::read_complete(archive)?;
     eprintln!(
-        "change set {id} for {}",
+        "change set {} for {}",
+        display_id(&id, io::stderr().is_terminal()),
         review::shown_name(&record.target.to_string_lossy())
     );
     if !series.is_empty() {

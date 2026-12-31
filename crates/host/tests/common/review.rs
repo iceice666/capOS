@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 #[path = "terminal.rs"]
-mod terminal;
+pub(super) mod terminal;
 
 #[derive(Clone, Copy)]
 pub enum Approval {
@@ -84,8 +84,25 @@ arguments = "any"
             .to_owned();
         assert_eq!(id.len(), 64);
         assert!(ok(&["diff", &id]).contains("+guest"));
+        let short = &id[..12];
+        assert!(ok(&["diff", short]).contains("+guest"));
+        assert!(
+            !cli()
+                .args(["discard", short])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         cmd = cli();
-        cmd.args(["apply", "latest"]);
+        cmd.args([
+            "apply",
+            if matches!(approval, Approval::Current) {
+                short
+            } else {
+                "latest"
+            },
+        ]);
         Some(id)
     } else {
         None

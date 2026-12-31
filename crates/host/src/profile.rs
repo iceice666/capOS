@@ -23,6 +23,7 @@ use super::{Limits, execute_vm};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod agents;
 mod cache;
+mod plan;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use agents::{ClaudeProfile, CodexProfile, ShellProfile};
 
@@ -265,9 +266,9 @@ pub fn private_dir(config: Option<PathBuf>) -> Result<PathBuf> {
         }
     };
     ensure!(path.is_absolute(), "config directory must be absolute");
-    let path = path
-        .canonicalize()
-        .context("cannot open private capOS directory")?;
+    let path = path.canonicalize().with_context(|| {
+        format!("cannot open private capOS directory {path:?} (expected mode 0700)")
+    })?;
     let meta = path.metadata()?;
     // SAFETY: geteuid takes no arguments.
     ensure!(
@@ -375,8 +376,10 @@ impl Profile {
             &Dir::open_ambient_dir(&config, cap_std::ambient_authority())?,
             "catalog.toml",
         )
-        .context("cannot read catalog.toml")?;
-        let data = read_config(&directory, "capos.toml").context("cannot read capos.toml")?;
+        .with_context(|| format!("cannot read catalog.toml in {config:?}"))?;
+        let data = read_config(&directory, "capos.toml").with_context(|| {
+            format!("cannot read capos.toml in {root:?}, use --project to specify the project root")
+        })?;
         let mut catalog: Catalog =
             toml::from_str(&policy).map_err(|e| anyhow!("catalog.toml: {}", e.message()))?;
         let project: Project =
@@ -567,81 +570,39 @@ impl Profile {
         Ok(app)
     }
 
-    pub fn plan(&self, name: Option<String>, args: &[String]) -> Result<ExitCode> {
-        if let Some(name) = name {
-            self.app(&name, args)?;
-        }
-        println!("project {:?}", self.root);
-        if let Some((helper, libkrun)) = &self.runtime {
-            println!("helper {helper:?}\nlibkrun {libkrun:?}");
-            println!("2 CPUs | 4096 MiB | 600 s | 512 MiB control limit");
-        }
-        for (id, app) in &self.apps {
-            let tool = &app.tool;
-            println!(
-                "{id} as {}  {}  image {:?}  arguments {:?}",
-                tool.command, tool.entry, tool.rootfs, tool.arguments
-            );
-            println!(
-                "  {:?} -> /work/{} (cwd)  {}  environment {}",
-                self.root.join(&tool.workspace),
-                tool.workspace,
-                match app.mode {
-                    Mode::Ro => "read-only",
-                    Mode::Scratch => "scratch, discard changes",
-                    Mode::Review => "snapshot, review after success, approval required",
-                },
-                if app.lang { "LANG" } else { "none" }
-            );
-            if let Some((name, destination)) = &app.https {
-                println!(
-                    "  {name}: {} (prefix itself and subpaths)",
-                    destination.describe()
-                );
-                println!(
-                    "  WARNING: this app can send readable data to this service through URLs and headers."
-                );
-            } else {
-                println!("  offline");
-            }
-            if app.cargo_cache {
-                println!(
-                    "  private Cargo target cache: executable guest data, 64 MiB, 1 hour, exact inputs only"
-                );
-            }
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        for (id, preset) in &self.codex {
-            preset.plan(id);
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        for (id, preset) in &self.claude {
-            preset.plan(id);
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if let Some((id, preset)) = &self.shell {
-            preset.plan(id);
-        }
-        println!("fingerprint {}", self.fingerprint);
-        Ok(ExitCode::SUCCESS)
-    }
-
     #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
 
+    fn approval_token(&self) -> Result<Option<String>> {
+        match fs::read_to_string(active(&self.config, &self.root)) {
+            Ok(token) => Ok(Some(token)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).context("cannot read project approval"),
+        }
+    }
+
+    fn is_current(&self, token: &str) -> bool {
+        token.starts_with(&format!("{}-", self.fingerprint)) && name_token(token)
+    }
+
     pub(crate) fn approval(&self) -> Result<String> {
-        let token = fs::read_to_string(active(&self.config, &self.root))
-            .context("project is not approved")?;
+        let token = self
+            .approval_token()?
+            .context("project is not approved, run capos approve")?;
         ensure!(
-            token.starts_with(&format!("{}-", self.fingerprint)) && name_token(&token),
-            "approval is stale, inspect the new plan"
+            self.is_current(&token),
+            "approval is stale, run capos plan to review changes"
         );
         Ok(token)
     }
 
     pub fn approve(&self, fingerprint: &str) -> Result<ExitCode> {
+        ensure!(
+            fingerprint.len() == self.fingerprint.len(),
+            "use the full fingerprint from capos plan --full or run capos approve interactively"
+        );
         ensure!(
             fingerprint == self.fingerprint,
             "project or policy changed since plan"

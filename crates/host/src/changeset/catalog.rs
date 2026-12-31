@@ -22,7 +22,7 @@ impl Entry {
         (self.record.created, self.modified)
     }
 
-    pub(super) fn line(&self, time: u64) -> String {
+    pub(super) fn line(&self, time: u64, short: bool) -> String {
         let record = &self.record;
         let status = match record.age_at(time) {
             Age::Future => "warning: created in the future".to_owned(),
@@ -61,7 +61,7 @@ impl Entry {
             .unwrap_or_else(|| "out of range".to_owned());
         format!(
             "{}  {warning}{commits} | {} bytes | {status} ({deadline})  {target}",
-            self.id,
+            display_id(&self.id, short),
             self.metadata.len()
         )
     }
@@ -85,6 +85,29 @@ fn inspect(path: &Path, id: &str) -> Result<Entry> {
     })
 }
 
+fn set_id(name: &std::ffi::OsStr) -> Option<&str> {
+    name.to_str()?
+        .strip_prefix("changes-")
+        .filter(|id| valid_id(id))
+}
+
+// Count even damaged or linked candidates. Only open and verify the selected
+// full ID through the normal locked review path.
+pub(super) fn resolve_prefix(config: &Path, prefix: &str) -> Result<String> {
+    let mut found = None;
+    for entry in fs::read_dir(config)? {
+        let name = entry?.file_name();
+        if let Some(id) = set_id(&name).filter(|id| id.starts_with(prefix)) {
+            ensure!(
+                found.is_none(),
+                "ambiguous change set ID, use a longer ID from capos list --full"
+            );
+            found = Some(id.to_owned());
+        }
+    }
+    found.context("no matching change set, run capos list")
+}
+
 pub(super) fn scan(
     config: &Path,
     mut unreadable: impl FnMut(&str, &anyhow::Error) -> Result<()>,
@@ -93,11 +116,7 @@ pub(super) fn scan(
     for dirent in fs::read_dir(config)? {
         let dirent = dirent?;
         let name = dirent.file_name();
-        let Some(id) = name
-            .to_str()
-            .and_then(|s| s.strip_prefix("changes-"))
-            .filter(|id| valid_id(id))
-        else {
+        let Some(id) = set_id(&name) else {
             continue;
         };
         match inspect(&dirent.path(), id) {
@@ -109,7 +128,7 @@ pub(super) fn scan(
     Ok(entries)
 }
 
-pub fn list(config: Option<PathBuf>) -> Result<ExitCode> {
+pub fn list(config: Option<PathBuf>, full: bool) -> Result<ExitCode> {
     let config = profile::private_dir(config)?;
     let mut damaged = false;
     let entries = scan(&config, |id, error| {
@@ -121,8 +140,15 @@ pub fn list(config: Option<PathBuf>) -> Result<ExitCode> {
         eprintln!("No saved change sets.");
     }
     let time = now()?;
+    let mut prefixes = std::collections::HashSet::new();
+    let short = !full
+        && io::stdout().is_terminal()
+        && !damaged
+        && entries
+            .iter()
+            .all(|e| prefixes.insert(&e.id[..SHORT_ID_LEN]));
     for entry in entries {
-        println!("{}", entry.line(time));
+        println!("{}", entry.line(time, short));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -233,6 +259,33 @@ mod tests {
     }
 
     #[test]
+    fn prefix_lookup_counts_damaged_candidates_and_never_guesses() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path();
+        assert!(resolve_prefix(config, "abcdef012345").is_err());
+        let id = example(config, 1).save(config, &mut io::empty())?;
+        let short = display_id(&id, true);
+        assert_eq!(short.len(), SHORT_ID_LEN);
+        assert!(!valid_prefix(&short[1..]));
+        assert!(!valid_prefix("../catalog.toml"));
+        assert!(!valid_prefix(&"A".repeat(12)));
+        assert_eq!(resolve_prefix(config, short)?, id);
+        let other = format!(
+            "{short}{}",
+            if id.as_bytes()[SHORT_ID_LEN] == b'0' {
+                "1"
+            } else {
+                "0"
+            }
+        );
+        fs::write(config.join(format!("changes-{other:0<64}")), "broken")?;
+        let error = resolve_prefix(config, short).unwrap_err();
+        assert!(error.to_string().contains("ambiguous"));
+        assert_eq!(resolve_prefix(config, &id[..SHORT_ID_LEN + 1])?, id);
+        Ok(())
+    }
+
+    #[test]
     fn listing_preserves_old_headers_and_marks_incomplete_and_expired_exports() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut old = &br#"{"target":"/old","approval":null,"baseline":"hash","created":1}
@@ -252,12 +305,12 @@ mod tests {
         let entries = scan(tmp.path(), |_, _| {
             anyhow::bail!("unexpected unreadable set")
         })?;
-        let line = entries[0].line(1 + TTL);
+        let line = entries[0].line(1 + TTL, false);
         assert!(line.starts_with(&id));
         assert!(line.contains("incomplete"));
         assert!(line.contains("expires in 24h"));
         assert!(!line.contains("private") && !line.contains('\n'));
-        assert!(entries[1].line(1 + TTL).contains("expired"));
+        assert!(entries[1].line(1 + TTL, false).contains("expired"));
         Ok(())
     }
 }

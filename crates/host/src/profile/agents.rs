@@ -247,18 +247,28 @@ fn resolve_tools(tools: &mut DevTools, hash: &mut Sha256, root: &Path) -> Result
 }
 
 fn plan_tests(sockets: bool, pty: bool) {
+    if sockets || pty {
+        println!("  Tests      MCP cargo_test | confirm each run | separate sandbox, 300 s");
+        println!("             Detached processes may persist. Inference can see test output.");
+    }
     if sockets {
-        println!(
-            "  socket_tests=true | temporary Unix sockets and localhost TCP including host services | wildcard listeners possible"
-        );
+        println!("             socket_tests=true | temporary Unix sockets and localhost TCP");
+        println!("             Includes host services. Wildcard listeners possible.");
     }
     if pty {
-        println!("  pty_tests=true | newly allocated PTYs in the test sandbox only");
+        println!("             pty_tests=true | newly allocated PTYs in the test sandbox only");
     }
-    if sockets || pty {
-        println!(
-            "  MCP cargo_test | confirm each run | separate sandbox, 300 s | detached processes may persist | test output visible to inference"
-        );
+}
+
+fn plan_tools(tools: &DevTools, test_only: bool) {
+    if test_only {
+        println!("  Tools      test runner only");
+    } else {
+        println!("  Tools      offline development tools and dependencies | local Git snapshot");
+    }
+    println!("  Bundle     {:?}", tools.bundle);
+    if let Some(vendor) = &tools.vendor {
+        println!("  Cargo      read-only Cargo sources {vendor:?}");
     }
 }
 
@@ -287,93 +297,97 @@ impl Preset for ClaudeProfile {
 
 impl ClaudeProfile {
     pub(super) fn plan(&self, id: &str) {
+        println!("\nClaude {id} as {}  (native macOS)", self.command);
+        println!("  Files      filtered project copy | Read,Glob,Grep | discard changes");
+        println!("  Network    POST https://api.anthropic.com/v1/messages");
+        println!("             Inference may transmit project contents.");
+        println!("  Login      macOS login Keychain access");
+        println!("  Binary     {:?}", self.binary);
         println!(
-            "Claude {id} as {}  native macOS  {:?}",
-            self.command, self.binary
-        );
-        if let Some(tools) = &self.tools {
-            plan_tests(self.socket_tests, self.pty_tests);
-            println!(
-                "  Claude --restricted, strict MCP | test runner only: tools {:?}, Cargo sources {:?}",
-                tools.bundle, tools.vendor
-            );
-        }
-        println!(
-            "  filtered project copy | Read,Glob,Grep | discard changes | tty={} | timeout={} s | max_requests={}",
+            "  Limits     tty={} | timeout={} s | max_requests={}",
             self.tty,
             self.timeout,
             self.max_requests
                 .map_or("unlimited".into(), |n| n.to_string())
         );
-        println!(
-            "  macOS login Keychain access | POST https://api.anthropic.com/v1/messages | inference may transmit project contents"
-        );
+        if let Some(tools) = &self.tools {
+            println!("  Client     Claude --restricted, strict MCP");
+            plan_tools(tools, true);
+            plan_tests(self.socket_tests, self.pty_tests);
+        }
     }
 }
 
 impl CodexProfile {
     pub(super) fn plan(&self, id: &str) {
+        println!("\nCodex {id} as {}  (native macOS)", self.command);
         println!(
-            "Codex {id} as {}  native macOS  {:?}",
-            self.command, self.binary
-        );
-        plan_tests(self.socket_tests, self.pty_tests);
-        if let Some(tools) = &self.tools {
-            if self.export_commits {
-                println!(
-                    "  export_commits=true | read host branch and HEAD | save commit authors, messages and intermediate versions | apply updates branch and index after review"
-                );
-            }
-            println!(
-                "  inherit_git_config={} (global user.name, user.email, init.defaultBranch, pull.rebase)",
-                self.inherit_git_config
-            );
-            println!(
-                "  offline development tools and dependencies {:?} | run temporary builds | local Git snapshot",
-                tools.bundle
-            );
-            if let Some(vendor) = &tools.vendor {
-                println!("  read-only Cargo sources {vendor:?}");
-            }
-        } else if let Some(tools) = &self.test_tools {
-            println!(
-                "  test runner only: tools {:?}, Cargo sources {:?}",
-                tools.bundle, tools.vendor
-            );
-        }
-        let limit = if self.tty && self.timeout.is_none() {
-            let idle = self
-                .idle_timeout
-                .unwrap_or(crate::codex::DEFAULT_IDLE_TIMEOUT);
-            format!("idle_timeout={idle} s (terminal input/output resets, no fixed deadline)")
-        } else {
-            format!("timeout={} s", self.timeout.unwrap_or_else(default_timeout))
-        };
-        println!(
-            "  project copy | {} | tty={} | inherit_config={} | model={:?} | {limit} | max_requests={}",
+            "  Files      filtered project copy | {}",
             if self.review {
-                "save for review including partial edits on failure"
+                "save for review, even on failure"
             } else {
                 "discard changes"
-            },
-            self.tty,
+            }
+        );
+        let (login, endpoint) = if self.subscription {
+            (
+                "ChatGPT subscription",
+                "https://chatgpt.com/backend-api/codex/responses",
+            )
+        } else {
+            ("OPENAI_API_KEY", "https://api.openai.com/v1/responses")
+        };
+        println!("  Network    POST {endpoint}");
+        println!("             Inference may transmit project contents.");
+        println!("  Login      {login}");
+        println!("  Binary     {:?}", self.binary);
+        println!(
+            "  Settings   inherit_config={} | model={:?}",
             self.inherit_config,
             self.model.as_deref().unwrap_or(if self.inherit_config {
                 "inherited or default"
             } else {
                 "default"
-            }),
+            })
+        );
+        let limit = if self.tty && self.timeout.is_none() {
+            let idle = self
+                .idle_timeout
+                .unwrap_or(crate::codex::DEFAULT_IDLE_TIMEOUT);
+            format!(
+                "idle_timeout={idle} s\n             Terminal activity resets the timer. No fixed deadline."
+            )
+        } else {
+            format!("timeout={} s", self.timeout.unwrap_or_else(default_timeout))
+        };
+        println!(
+            "  Limits     tty={} | max_requests={} | {limit}",
+            self.tty,
             self.max_requests
                 .map_or("unlimited".into(), |n| n.to_string())
         );
-        println!(
-            "  {} | inference may transmit project contents",
-            if self.subscription {
-                "ChatGPT subscription | POST https://chatgpt.com/backend-api/codex/responses"
-            } else {
-                "OPENAI_API_KEY | POST https://api.openai.com/v1/responses"
+        if let Some(tools) = &self.tools {
+            plan_tools(tools, false);
+            println!(
+                "  Builds     temporary builds allowed\n  Git        inherit_git_config={}",
+                self.inherit_git_config
+            );
+            if self.inherit_git_config {
+                println!(
+                    "             Global user.name, user.email, init.defaultBranch, pull.rebase"
+                );
             }
-        );
+            if self.export_commits {
+                println!("             export_commits=true | read host branch and HEAD");
+                println!("             Save authors, messages and intermediate versions.");
+                println!(
+                    "             Applying commits updates the branch and index after review."
+                );
+            }
+        } else if let Some(tools) = &self.test_tools {
+            plan_tools(tools, true);
+        }
+        plan_tests(self.socket_tests, self.pty_tests);
     }
 }
 
@@ -482,24 +496,20 @@ impl ShellProfile {
     }
 
     pub(super) fn plan(&self, id: &str) {
+        println!("\nShell {id}  (native macOS)");
+        println!("  Files      filtered project copy | save edits for review, even on failure");
+        println!("  Network    offline");
         println!(
-            "Shell {id}  native macOS  /bin/zsh | auto_enter={} | idle_timeout={} s",
-            self.auto_enter,
+            "  Shell      /bin/zsh | fish={} | interactive PTY | idle_timeout={} s",
+            self.fish().is_some(),
             self.idle_seconds()
         );
-        println!(
-            "  offline | interactive PTY | filtered project copy | save file edits for review, including partial edits on failure"
-        );
+        println!("  Entry      auto_enter={}", self.auto_enter);
         if self.auto_enter {
-            println!("  installed shell hook replaces the invoking shell, exit ends the session");
+            println!("             The hook replaces your shell. Exiting ends the session.");
         }
         if let Some(tools) = &self.tools {
-            println!(
-                "  offline development tools {:?}, Cargo sources {:?} | local Git snapshot | fish={}",
-                tools.bundle,
-                tools.vendor,
-                self.fish().is_some()
-            );
+            plan_tools(tools, false);
         }
     }
 }

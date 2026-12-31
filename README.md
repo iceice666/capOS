@@ -60,6 +60,11 @@ socket = "ask"
 
 [claude]
 profile = "read"
+
+[shell]
+profile = "development"
+auto_enter = true
+tools = true
 ```
 
 你在專案外的 `~/.config/capos/catalog.toml` 定義每個 profile 的執行檔、登入方式和權限上限。**專案省略的額外權限預設關閉，請求超過上限時 `capos plan` 會拒絕整份計畫。** 其他專案只要基本功能時，寫 `[codex]` 和 `profile = "review"` 兩行即可。
@@ -77,15 +82,17 @@ mkdir -p "$HOME/.config/capos"
 chmod 700 "$HOME/.config/capos"
 ```
 
-在可信的 capOS 專案根目錄執行 `nix develop -c just macos-codex-prepare`，準備工具包和離線相依套件。依照[私人 catalog 範例](docs/codex.md#用-profile-直接啟動)填入兩個 CLI 和工具包的可信絕對路徑。
+在可信的 capOS 專案根目錄執行 `nix develop -c just macos-codex-prepare`，準備工具包和離線相依套件。依照[私人 catalog 範例](docs/codex.md#用-profile-直接啟動)填入兩個 CLI 和工具包的可信絕對路徑。本專案也請求了 `[shell]`，請一併設定 [`[shell.development]` 的權限和工具路徑](docs/shell.md#1-準備主機與專案設定)。若你的專案只需要兩個助理，可省略專案和私人設定中的 shell 區段。
 
-接著執行 `capos plan`，確認專案路徑、指令、登入方式、連線目的地及各項權限。將下方的 `FINGERPRINT` 換成該計畫的完整指紋，再核准並離線測試。
+執行 `capos plan` 可以先看核准狀態和各工具的權限。第一次設定時也可以直接執行 `capos approve`。它會列出整份計畫，請核對專案路徑、指令、檔案存取、登入方式和連線目的地，再輸入 `y` 核准。直接按 Enter 會取消。
 
 ```sh
-capos approve --fingerprint FINGERPRINT
+capos approve
 capos codex --profile review --check
 capos claude --profile read --check
 ```
+
+終端預設顯示 12 碼計畫 ID。若需非互動核准，請用 `capos plan --full` 檢查完整指紋，再將已核對的 64 碼指紋交給 `capos approve --fingerprint FINGERPRINT`。重新核准會讓舊的 wrapper 和待審變更集失效。
 
 移除 `--check` 即可啟動對應的助理。專案請求或私人設定變更後，請重新檢查計畫並核准。執行 `capos revoke` 可撤銷本專案的授權。
 
