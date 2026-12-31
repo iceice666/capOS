@@ -9,6 +9,8 @@ capOS 是用 Rust 寫的能力式沙箱（capability-based sandbox），用來�
 | 進入專案後自動在離線副本執行 zsh 或 fish | [`capos shell` 和 direnv hook](docs/shell.md) | Apple Silicon 上的 macOS 原生沙箱 |
 | 在專案副本中使用 AI 助理 | [`capos codex`](docs/codex.md)、[`capos claude`](docs/claude-code.md) | Apple Silicon 上的 macOS 原生沙箱，Claude Code 另支援 Linux microVM |
 
+[開發路線圖](plans/README.md) 列出各階段的驗收進度、下一步與尚未實作的提案。
+
 ## 快速開始
 
 使用支援 flakes 的 Nix，在可信的 capOS 原始碼目錄就能執行 CLI。
