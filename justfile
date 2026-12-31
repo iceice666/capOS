@@ -77,6 +77,11 @@ macos-vm-test: macos
     CAPOS_REQUIRE_VM=1 target/with-vm cargo test -p capos --test vm -- --nocapture --test-threads=1
     ./probes/macos/check-cli.sh
 
+# Use the Linux devShell's standard image for VM tests and a separate Cargo image.
+[linux]
+linux-vm-test: check
+    bash probes/check-linux-vm.sh
+
 # Keep the formatter and its compiler dependencies out of the default image.
 [macos]
 macos-rustfmt: macos
@@ -89,7 +94,7 @@ macos-rustfmt: macos
 macos-cargo: macos
     nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
     target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" sh probes/check-cargo.sh target/debug/capos
-    target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" bash probes/check-cargo-cache.sh
+    target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" bash probes/check-cargo-cache.sh target/debug/capos
 
 # Exercise a private test registry and a separate offline build VM.
 [macos]
@@ -176,7 +181,8 @@ macos-bench runs="30": macos
 
 [linux]
 linux-bench runs="30":
-    cargo build -p capos
+    cargo build --locked -p capos
+    mkdir -p target
     nix build .#guest-rootfs --out-link target/guest-rootfs
     nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
     nix build .#guest-rootfs-rustfmt --out-link target/guest-rootfs-rustfmt
@@ -190,9 +196,14 @@ macos-profile-bench runs="30": macos
 
 [linux]
 linux-profile-bench runs="30":
-    cargo build -p capos
+    cargo build --locked -p capos
+    mkdir -p target
     nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
     python3 probes/bench-vm.py --profiles --runs {{quote(runs)}}
+
+# Validate both CSVs and summarize timings without starting a VM.
+bench-report runs="30":
+    python3 probes/bench-vm.py --verify --runs {{quote(runs)}}
 
 # Compare real cache transfer costs with controlled, guest-only padding.
 [macos]
@@ -202,6 +213,7 @@ macos-cache-bench runs="5": macos
 
 [linux]
 linux-cache-bench runs="5":
-    cargo build -p capos
+    cargo build --locked -p capos
+    mkdir -p target
     nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
     python3 probes/bench-vm.py --cache-sizes --runs {{quote(runs)}}

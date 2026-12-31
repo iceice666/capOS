@@ -86,7 +86,7 @@ target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" target/debug/ca
   --scratch project=./sample -- sh -ec 'cd project && cargo build --offline'
 ```
 
-Linux 可在開發環境中執行 `nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo` 和 `cargo build -p capos`，再用 `CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" sh probes/check-cargo.sh target/debug/capos` 驗證。一般映像不包含 Cargo。上述測試不會下載 registry 套件，也不會沿用 host 的 Cargo 快取。
+Linux 可在開發環境中執行 `nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo` 和 `cargo build -p capos`，再用 `CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" sh probes/check-cargo.sh "${CARGO_TARGET_DIR:-target}/debug/capos"` 驗證。一般映像不包含 Cargo。上述測試不會下載 registry 套件，也不會沿用 host 的 Cargo 快取。
 
 ### npm 受限下載與離線建置
 
@@ -249,7 +249,7 @@ capos batch --app build \
 
 ### 離線 Cargo 短期快取
 
-預設關閉。只有私人 catalog 和專案都明列 `cargo_cache = true`，且使用 `/bin/cargo` 與 `scratch` 時才會啟用。請保留工作區名稱 `capos-cache` 給快取掛載。Apple Silicon 可執行 `nix develop -c just macos-cargo` 建立映像並測試。Linux 可在前述 Cargo 開發環境執行 `CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" bash probes/check-cargo-cache.sh`。
+預設關閉。只有私人 catalog 和專案都明列 `cargo_cache = true`，且使用 `/bin/cargo` 與 `scratch` 時才會啟用。請保留工作區名稱 `capos-cache` 給快取掛載。Apple Silicon 可執行 `nix develop -c just macos-cargo` 建立映像並測試。Linux 可在前述 Cargo 開發環境執行 `CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" bash probes/check-cargo-cache.sh "${CARGO_TARGET_DIR:-target}/debug/capos"`。也可以用 [`just linux-vm-test`](../README.md#linux-kvm-專項驗收) 一併執行兩項探測。
 
 ```toml
 # 加入私人 catalog.toml

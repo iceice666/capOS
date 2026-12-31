@@ -112,6 +112,8 @@ use capos
 | `just test` | 執行 Rust 測試 |
 | `just check` | 檢查格式，並對工作區和 Wasm 元件執行 Clippy |
 | `just host-test` | 在主機驗收已套用的修改，要求 Linux VM 實際開機 |
+| `just linux-vm-test` | 在 x86_64 Linux 上驗收 KVM、撤權、HTTPS 與離線 Cargo 快取 |
+| `just bench-report` | 離線檢查兩份 VM 量測 CSV，預設每組 30 筆 |
 
 主機與元件的介面定義在 [wit/capos.wit](wit/capos.wit)。[腳本解析器](crates/script/) 也用於預測腳本會要求哪些能力，實際權限由[主機端處理器](crates/host/src/handlers/) 在每次操作時檢查。
 
@@ -126,6 +128,18 @@ nix develop -c just host-test
 Apple Silicon 需先[準備 Homebrew 和 libkrun](probes/macos/README.md)。Linux 需要能讀寫 `/dev/kvm`。指令會執行 `just check`、準備 VM、確認 guest 的 `uname -s` 回傳 `Linux`，再以單執行緒跑預設 Rust 測試。建置腳本和測試程式會直接在主機執行，無需修改 `capos.toml` 或授予助理額外權限。
 
 驗收時設定 `CAPOS_REQUIRE_VM=1`，缺少 VM 執行條件就會失敗。標記為 `#[ignore]` 的選用測試仍會略過。一般 `just test` 保留原有的跳過行為，可用 `cargo test -p capos --test vm -- --nocapture` 查看原因。另見 [VM 效能測量](docs/vm-benchmarks.md)。
+
+### Linux KVM 專項驗收
+
+在沙箱外的 x86_64 Linux 主機上，確認目前帳號可讀寫 `/dev/kvm`，且可建立 PTY 和本機 socket。在專案的 Linux devShell 中執行以下指令。
+
+```sh
+just linux-vm-test
+```
+
+devShell 提供 `CAPOS_LIBKRUN` 和一般映像 `CAPOS_ROOTFS`。[驗收腳本](probes/check-linux-vm.sh) 先用本次建置的 CLI 確認 guest 回傳 `Linux`，再以單執行緒跑完整的 `vm` 與 `profile` 測試。離線 Cargo 探測另用 `nix build .#guest-rootfs-cargo` 建立映像。已有映像時可用 `CAPOS_CARGO_ROOTFS` 指定目錄。可自訂 `CARGO_TARGET_DIR`。
+
+只有 `Real VM tests` 組的通過數計入實機測試。開機前拒絕、profile 政策與模擬 helper 另列。必要測試出現 `skipped:`、`ignored` 或零案例都會使驗收失敗。`Negative controls` 組會刻意移除設定或換成空映像，檢查一般模式與嚴格模式是否如預期跳過或失敗。最後兩個 Cargo 探測也通過才會印出 `Linux VM acceptance passed`。詳見 [M1 清單](plans/linux-kvm-validation.md) 和 [Linux 量測流程](docs/vm-benchmarks.md#linux-kvm-量測流程)。
 
 ## 授權條款
 

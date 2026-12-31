@@ -11,9 +11,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-CLI = "target/debug/capos"
+CLI = str(Path(os.environ.get("CARGO_TARGET_DIR", "target"), "debug/capos").absolute())
 CASES = ("empty", "format", "build", "restore", "batch")
 # Cache bytes cross the host as an opaque blob. Only the disposable guest
 # unpacks them. Normalize source timestamps for this immutable fixture because
@@ -177,7 +178,7 @@ def profile_fixture(base):
     cargo_fixture(root / "project")
     config = base / "config"
     env = environment(base, "build")
-    helper = env.get("CAPOS_VM_HELPER", str(Path(CLI).resolve()))
+    helper = env.get("CAPOS_VM_HELPER", CLI) if sys.platform == "darwin" else CLI
     catalog = (
         f'helper = {json.dumps(helper)}\n'
         f'libkrun = {json.dumps(env["CAPOS_LIBKRUN"])}\n'
@@ -299,13 +300,92 @@ def cache_sizes(base, rounds, rng):
     report(rows, [f"{n}MiB-{case}" for n in PADDING_MIB for case in cases])
 
 
+def percentile(values, p):
+    return sorted(values)[math.ceil(p * len(values)) - 1]
+
+
+def read_samples(path, cases, runs):
+    # Each shuffled round includes every case once. Validate the sequence too,
+    # so a duplicated case cannot compensate for a missing one in another round.
+    groups = {case: [] for case in cases}
+    with open(path, newline="") as stream:
+        reader = csv.DictReader(stream)
+        for trial in range(1, runs + 1):
+            seen = set()
+            for _ in cases:
+                row = next(reader, None)
+                if not row or None in row or None in row.values():
+                    raise ValueError(f"{path} round {trial}: missing or malformed sample")
+                case = row.get("case")
+                if case not in groups or case in seen:
+                    raise ValueError(f"{path} round {trial}: unexpected case {case!r}")
+                seen.add(case)
+                sample = {}
+                metrics = ["total_ms", "rss_mib"]
+                if cases == PROFILE_CASES:
+                    builds = int(row["rebuilds"])
+                    expected = range(1, 6) if case == "five" else [int(case != "hit")]
+                    if builds not in expected or (case == "hit" and "miss" not in seen):
+                        raise ValueError(f"{path} round {trial}: invalid {case} cache result")
+                    sample["rebuilds"] = builds
+                else:
+                    metrics.extend(["prepare_ms", "boot_ms", "first_ms", "finish_ms", "tmp_mib"])
+                    if case in ("build", "restore", "batch"):
+                        metrics.append("normalize_ms")
+                    if case == "batch":
+                        metrics.append("repeat_ms")
+                    if case == "format":
+                        metrics.append("diff_ms")
+                for metric in metrics:
+                    try:
+                        value = Decimal(row[metric])
+                    except (KeyError, InvalidOperation) as error:
+                        raise ValueError(f"{path} round {trial}: missing {case} {metric}") from error
+                    if not value.is_finite() or value < 0 or (metric == "total_ms" and not value):
+                        raise ValueError(f"{path} round {trial}: invalid {case} {metric}")
+                    sample[metric] = value
+                groups[case].append(sample)
+        if next(reader, None) is not None:
+            raise ValueError(f"{path}: more than {runs} rounds")
+    return groups
+
+
+def verify(directory, runs):
+    vm = read_samples(directory / "bench-vm.csv", CASES, runs)
+    profiles = read_samples(directory / "bench-profiles.csv", PROFILE_CASES, runs)
+    print("| case | n | p50 ms | p95 ms | max ms | RSS p50 MiB | tmp p50 MiB |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    medians = {}
+    for case, rows in (vm | profiles).items():
+        times = [r["total_ms"] for r in rows]
+        medians[case] = percentile(times, 0.5)
+        rss = percentile([r["rss_mib"] for r in rows], 0.5)
+        tmp = f'{percentile([r["tmp_mib"] for r in rows], 0.5):.3f}' if case in vm else "—"
+        print(f"| {case} | {len(rows)} | {medians[case]:.3f} | {percentile(times, 0.95):.3f} "
+              f"| {max(times):.3f} | {rss:.3f} | {tmp} |")
+
+    builds = [r["rebuilds"] for r in profiles["five"]]
+    print(f"Batch compilations: {sum(builds)}/{5 * runs}, "
+          f"{sum(n > 1 for n in builds)} rounds with extra builds.")
+    plain = medians["plain"]
+    saving = plain - medians["hit"]
+    if saving > 0:
+        cost = max(0, medians["miss"] - plain)
+        print(f"Estimated further hits to break even: {math.ceil(cost / saving)}.")
+    else:
+        print("Cache hits do not save time at p50.")
+    batch = medians["five"]
+    print(f"Estimated savings vs 5 × plain p50: {5 * plain - batch:.3f} ms "
+          f"({(1 - batch / (5 * plain)):.1%}).")
+
+
 def report(rows, cases):
     print("case metric p50 p95 max")
     for case in cases:
         for key in list(rows[0])[1:]:
-            values = sorted(r[key] for r in rows if r["case"] == case and r[key] is not None)
+            values = [r[key] for r in rows if r["case"] == case and r[key] is not None]
             if values:
-                p50, p95 = (values[math.ceil(p * len(values)) - 1] for p in (0.5, 0.95))
+                p50, p95 = (percentile(values, p) for p in (0.5, 0.95))
                 print(f"{case} {key} {p50:.3f} {p95:.3f} {max(values):.3f}")
 
 
@@ -313,6 +393,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=30)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true",
+                      help="validate and summarize the two existing benchmark CSVs offline")
     mode.add_argument("--profiles", action="store_true",
                       help="measure approved Cargo apps and batch execution")
     mode.add_argument("--cache-sizes", action="store_true",
@@ -320,6 +402,11 @@ def main():
     options = parser.parse_args()
     if options.runs < 1:
         parser.error("--runs must be positive")
+    if options.verify:
+        try:
+            return verify(Path("target"), options.runs)
+        except (OSError, ValueError, KeyError, csv.Error) as error:
+            parser.error(f"invalid benchmark data: {error}")
     rows = []
     rng = random.Random(42)
     with tempfile.TemporaryDirectory() as directory:

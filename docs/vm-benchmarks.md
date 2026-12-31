@@ -27,6 +27,31 @@ Guest 用 Bash 的 `EPOCHREALTIME` 計算首次命令 `first_ms` 和每輪後四
 
 `rss_mib` 取主機 `wait4` 回報的峰值 RSS，無法代表整台機器的記憶體增量。`tmp_mib` 取命令完成時 guest 的 `/tmp` 和 `/layers` 兩個 tmpfs 已用量總和。這個數字不含主機暫存目錄，也可能漏掉執行中已刪除的檔案。
 
+## Linux KVM 量測流程
+
+Linux 實測結果待補。在同一台 x86_64 Linux 主機的 devShell 中先通過 [KVM 專項驗收](../README.md#linux-kvm-專項驗收)。以下指令先各試跑一輪，確認兩份檔案都可解析，再覆寫為正式的 30 輪結果。任一指令失敗就停止，查明原因後重跑。請一併保存兩份 CSV 和執行紀錄，避免混用不同主機或版本的資料。
+
+```sh
+just linux-bench 1 && just linux-profile-bench 1 && just bench-report 1
+just linux-bench 30 && just linux-profile-bench 30 && just bench-report 30
+```
+
+紀錄測試日期、Git 版本與工作區修改、CPU、核心、Rust 與 guest Cargo 版本、libkrun 和三個映像的實際路徑。預設為 debug CLI、2 vCPU、4096 MiB guest RAM。可用下列指令收集環境資訊。量測使用 `CARGO_TARGET_DIR` 下的 CLI，映像連結和 CSV 都放在專案的 `target/`。
+
+```sh
+git rev-parse HEAD
+git status --short
+uname -mrs
+grep -m1 'model name' /proc/cpuinfo
+rustc --version
+readlink -f "$CAPOS_LIBKRUN" target/guest-rootfs{,-cargo,-rustfmt}
+CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" "${CARGO_TARGET_DIR:-target}/debug/capos" exec -- cargo --version
+```
+
+`just bench-report` 離線檢查 `bench-vm.csv` 每輪 5 組共 150 筆、`bench-profiles.csv` 每輪 4 組共 120 筆。每輪各組須恰好一次，正式快取須先未命中再命中，重編次數須符合工作量。報表保留慢樣本，列出各組總時間 p50、p95、最大值、峰值 RSS 的 p50 和五步批次的實際編譯次數。`tmp_mib` 只反映命令結束時的 guest 用量。可用 `python3 probes/test_bench_vm.py` 在沒有 KVM 的環境測試報表。
+
+成本估算只使用正式 profile 的總時間 p50。首次額外成本為 `max(0, miss − plain)`，每次命中節省 `plain − hit`。兩者相除後無條件進位，即為抵銷首次成本所需的後續命中次數。若命中沒有省時，報表會明列。五步批次節省時間估算為 `5 × plain − five`，其中五次獨立冷建置的總時間由單次中位數推估。
+
 ## Apple Silicon 實測
 
 2026-12-30，Apple M5 Pro、64 GiB、macOS 26.7.2 arm64。使用 debug CLI、2 vCPU、4096 MiB guest RAM、Cargo 1.100.0。每組 30 筆，共啟動 150 次受測 VM。初始快取為 296,960 bytes。

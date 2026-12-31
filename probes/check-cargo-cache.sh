@@ -1,13 +1,15 @@
 #!/bin/bash
-# Run with the Cargo image and the signed helper on Apple Silicon.
+# Resolve the CLI before entering either temporary project.
 set -euo pipefail
 base=$(mktemp -d)
 trap 'rm -rf "$base"' EXIT
 private="$base/private"
 mkdir -m 700 "$private"
-cli=("$PWD/target/debug/capos" --config-dir "$private")
+binary=${1:-${CARGO_TARGET_DIR:-target}/debug/capos}
+if [[ $binary != /* ]]; then binary="$PWD/$binary"; fi
+cli=("$binary" --config-dir "$private")
 cat > "$private/catalog.toml" <<CAT
-helper = "${CAPOS_VM_HELPER:-$PWD/target/debug/capos}"
+helper = "${CAPOS_VM_HELPER:-$binary}"
 libkrun = "$CAPOS_LIBKRUN"
 [apps.build]
 command = "offline-cargo"

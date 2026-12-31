@@ -21,7 +21,7 @@ use capos::handlers::{
 };
 use common::Upstream;
 
-fn executor_with_timeout(timeout: Duration) -> Option<VmExecutor> {
+fn vm_config() -> Option<VmConfig> {
     let helper = PathBuf::from(env!("CARGO_BIN_EXE_capos"));
     let config = VmConfig::from_env(helper);
     #[cfg(target_os = "linux")]
@@ -34,7 +34,7 @@ fn executor_with_timeout(timeout: Duration) -> Option<VmExecutor> {
         Ok(config)
     });
     match config {
-        Ok(config) => Some(VmExecutor::new(VmConfig { timeout, ..config })),
+        Ok(config) => Some(config),
         Err(why) => {
             if std::env::var("CAPOS_REQUIRE_VM").as_deref() == Ok("1") {
                 panic!("VM required: {why}");
@@ -43,6 +43,10 @@ fn executor_with_timeout(timeout: Duration) -> Option<VmExecutor> {
             None
         }
     }
+}
+
+fn executor_with_timeout(timeout: Duration) -> Option<VmExecutor> {
+    vm_config().map(|config| VmExecutor::new(VmConfig { timeout, ..config }))
 }
 
 fn executor() -> Option<VmExecutor> {
@@ -1312,6 +1316,36 @@ fn pipe_stops_if_the_downstream_reader_disconnects() {
     );
 }
 
+#[path = "common/review.rs"]
+mod review;
+
+fn review_vm_export(deferred: bool) {
+    let Some(runtime) = vm_config() else { return };
+    for state in [
+        review::Approval::Current,
+        review::Approval::Revoked,
+        review::Approval::Replaced,
+    ] {
+        review::check(
+            &runtime.helper,
+            &runtime.libkrun,
+            &runtime.rootfs,
+            deferred,
+            state,
+        );
+    }
+}
+
+#[test]
+fn revocation_while_reviewing_blocks_immediate_vm_exports() {
+    review_vm_export(false);
+}
+
+#[test]
+fn revocation_while_reviewing_preserves_but_blocks_deferred_vm_exports() {
+    review_vm_export(true);
+}
+
 mod tty {
     use super::*;
     use std::fs::File;
@@ -1441,10 +1475,12 @@ mod tty {
             command.arg("--config-dir").arg(&config);
             command
         };
-        let run = |script: &str| {
+        let run = |script: &str, timeout: &str| {
             cli()
                 .args([
                     "exec",
+                    "--timeout",
+                    timeout,
                     "--defer",
                     "--review",
                     &format!("src={}", inside.display()),
@@ -1458,12 +1494,23 @@ mod tty {
         };
         let file = inside.join("notes.txt");
         assert_eq!(
-            run("echo failed > src/notes.txt; exit 4").status.code(),
+            run("echo failed > src/notes.txt; exit 4", "60")
+                .status
+                .code(),
             Some(4)
         );
         assert_eq!(fs::read_dir(&config).unwrap().count(), 0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello\n");
+        let timed_out = run("echo changed > src/notes.txt; sleep 30", "3");
+        assert!(!timed_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&timed_out.stderr).contains("killed after 3"),
+            "{timed_out:?}"
+        );
+        assert_eq!(fs::read_dir(&config).unwrap().count(), 0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello\n");
         let save = || {
-            let out = run("echo changed > src/notes.txt");
+            let out = run("echo changed > src/notes.txt", "60");
             assert!(out.status.success(), "{out:?}");
             String::from_utf8(out.stderr)
                 .unwrap()
