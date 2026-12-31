@@ -421,6 +421,8 @@ profile = "review"'
 
 引號內文字加上一個換行必須與 `capos.toml` 逐位元組相符。兩種方式都需要 capOS 授權。
 
+如果載入時看到 `approval is stale`，表示先前核准的計畫已變更。`use capos` 會警告你指令可能直接在主機執行，並停止啟用 capOS。請先在專案根目錄執行 `capos plan` 檢查變更，確認權限符合預期後再執行 `capos approve` 和 `direnv reload`。
+
 Apple Silicon 可執行 `nix develop -c just macos-profile` 測試離線 VM，或用 `nix develop -c just macos-codex-native` 測試 [Codex profile](codex.md#用-profile-直接啟動)。兩者使用獨立的 HOME。若專案本身就是 capOS，請在專案外安裝一份可信的 capos 執行檔，指向專案內 `target` 的符號連結無法通過檢查。
 
 ### Apple Silicon 實測與第一階段整合

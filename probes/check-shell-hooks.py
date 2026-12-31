@@ -52,12 +52,21 @@ def check(home, shell):
         # before staging a copy. The remaining host command must never run.
         for cwd, action in [(home, 'cd "$PROJECT/sub directory" &&'), (project, prompt + ";")]:
             result = run(*args, f"{init}; {action} echo continued", cwd=cwd, success=False)
+            assert "capOS activation failed" not in result.stderr, result
             if auto:
                 reason = "requires a terminal" if shell == "zsh" else "bin/fish"
                 assert result.returncode == 2 and reason in result.stderr, result
                 assert "continued" not in result.stdout, result
             else:
                 assert result.returncode == 0 and "continued" in result.stdout, result
+    # Change only the catalog so direnv still allows the project's request.
+    with (private / "catalog.toml").open("a") as catalog:
+        catalog.write("# changed after approval\n")
+    result = run("direnv", "export", shell, success=False)
+    assert "approval is stale" in result.stderr, result
+    assert "WARNING: capOS activation failed" in result.stderr, result
+    assert "outside the sandbox" in result.stderr, result
+    assert "CAPOS_SHELL_ACTIVATION" not in result.stdout, result
     print(f"{shell} hooks passed")
 
 

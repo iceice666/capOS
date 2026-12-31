@@ -14,8 +14,12 @@ use_capos() {
         fi
     fi
     watch_file "$config/catalog.toml"
-    bin=$("$cli" --config-dir "$config" activate --project "$PWD") || return 1
-    [[ "$bin" = /* && -d "$bin" ]] || return 1
+    # Keep activate's diagnostic (e.g. stale approval) visible on stderr.
+    if ! bin=$("$cli" --config-dir "$config" activate --project "$PWD") ||
+        [[ "$bin" != /* || ! -d "$bin" ]]; then
+        log_error "WARNING: capOS activation failed. Commands may run directly on the host outside the sandbox."
+        return 1
+    fi
     # Only a host-created activation can opt in. The shell command checks
     # the token, project, current directory and grant again before launch.
     if [[ -f "$bin/.auto-shell" ]]; then
