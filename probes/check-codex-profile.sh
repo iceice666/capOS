@@ -25,7 +25,15 @@ mkdir -p "$HOME/.local/bin" "$DIRENV_CONFIG/lib" "$HOME/.codex" "$base/project/s
 mkdir -m 700 "$HOME/.config/capos"
 ln -s "$cli" "$HOME/.local/bin/capos"
 cp integrations/direnv/capos.sh "$DIRENV_CONFIG/lib/"
-cp .envrc capos.toml flake.nix flake.lock "$base/project/"
+cp .envrc flake.nix flake.lock "$base/project/"
+# Exercise both clients without requiring the optional developer tools bundle.
+request='[codex]
+profile = "review"
+inherit_config = true
+
+[claude]
+profile = "read"'
+printf '%s\n' "$request" > "$base/project/capos.toml"
 echo 'model = "gpt-5.5"' > "$HOME/.codex/config.toml"
 cat > "$HOME/.config/capos/catalog.toml" <<TOML
 [codex.review]
@@ -65,8 +73,7 @@ cd ..
     log_error() { echo "$*" >&2; }
     watch_file() { :; }
     PATH_add() { test "$1" = "$bin"; }
-    use_capos 'codex = ["review"]
-claude = ["read"]'
+    use_capos "$request"
     if use_capos 'codex = ["changed"]'; then exit 1; fi
     if use_capos; then exit 1; fi
 )

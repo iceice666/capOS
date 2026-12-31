@@ -43,14 +43,27 @@ hello
 
 ## 在專案中啟用 Codex 和 Claude Code
 
-本專案的 [capos.toml](capos.toml) 在 Apple Silicon 上請求兩個原生 profile。
+在 Apple Silicon 上，專案用 [capos.toml](capos.toml) 選擇原生 profile，並列出需要的額外權限。本專案使用以下設定。
 
 ```toml
-codex = ["review"]
-claude = ["read"]
+[codex]
+profile = "review"
+tools = true
+inherit_config = true
+inherit_git_config = true
+export_commits = true
+
+[codex.tests]
+pty = "ask"
+socket = "ask"
+
+[claude]
+profile = "read"
 ```
 
-這些名稱由你在專案外的 `~/.config/capos/catalog.toml` 定義。依照[範例設定](docs/codex.md#用-profile-直接啟動)，Codex 可以在副本中修改程式碼，結束後由你審閱是否寫回。Claude Code 預設只能搜尋和讀取檔案。
+你在專案外的 `~/.config/capos/catalog.toml` 定義每個 profile 的執行檔、登入方式和權限上限。**專案省略的額外權限預設關閉，請求超過上限時 `capos plan` 會拒絕整份計畫。** 其他專案只要基本功能時，寫 `[codex]` 和 `profile = "review"` 兩行即可。
+
+這份設定讓 Codex 在副本中使用開發工具、沿用 Codex 和 Git 偏好，並匯出提交供你審閱。需要虛擬終端（PTY）或本機 socket 的 Cargo 測試，每次都要取得你的核准。Claude Code 只取得搜尋和讀取工具。
 
 **連線推論時，助理讀得到的內容都可能傳給模型服務。** 請只開放可以分享的資料。若資料必須留在本機，可使用[離線執行](docs/general-purpose-execution.md#離線執行)。
 
@@ -63,7 +76,9 @@ mkdir -p "$HOME/.config/capos"
 chmod 700 "$HOME/.config/capos"
 ```
 
-依照[範例](docs/codex.md#用-profile-直接啟動)建立私人 catalog，填入兩個 CLI 的可信絕對路徑。接著在專案根目錄執行 `capos plan`，確認專案路徑、指令、登入方式和連線目的地。將下方的 `FINGERPRINT` 換成該計畫的完整指紋，再核准並離線測試。
+在可信的 capOS 專案根目錄執行 `nix develop -c just macos-codex-prepare`，準備工具包和離線相依套件。依照[私人 catalog 範例](docs/codex.md#用-profile-直接啟動)填入兩個 CLI 和工具包的可信絕對路徑。
+
+接著執行 `capos plan`，確認專案路徑、指令、登入方式、連線目的地及各項權限。將下方的 `FINGERPRINT` 換成該計畫的完整指紋，再核准並離線測試。
 
 ```sh
 capos approve --fingerprint FINGERPRINT

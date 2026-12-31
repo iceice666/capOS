@@ -78,10 +78,38 @@ enum Mode {
 struct Project {
     #[serde(default)]
     apps: BTreeMap<String, Request>,
-    #[serde(default)]
-    codex: Vec<String>,
-    #[serde(default)]
-    claude: Vec<String>,
+    #[serde(default, deserialize_with = "native_requests")]
+    codex: NativeRequests,
+    #[serde(default, deserialize_with = "native_requests")]
+    claude: NativeRequests,
+}
+
+// Keep name lists as shorthand for selecting only the base profile. Decode
+// the remaining keys against each client's own schema before granting access.
+type NativeRequests = Vec<(String, toml::Table)>;
+
+fn native_requests<'de, D: serde::Deserializer<'de>>(input: D) -> Result<NativeRequests, D::Error> {
+    use serde::de::Error;
+    match toml::Value::deserialize(input)? {
+        toml::Value::Table(mut options) => {
+            let Some(toml::Value::String(profile)) = options.remove("profile") else {
+                return Err(D::Error::custom(
+                    "expected a native profile name in `profile`",
+                ));
+            };
+            Ok(vec![(profile, options)])
+        }
+        toml::Value::Array(names) => names
+            .into_iter()
+            .map(|name| match name {
+                toml::Value::String(name) => Ok((name, toml::Table::new())),
+                _ => Err(D::Error::custom("expected a list of native profile names")),
+            })
+            .collect(),
+        _ => Err(D::Error::custom(
+            "expected a native profile table or name list",
+        )),
+    }
 }
 
 #[derive(Deserialize)]

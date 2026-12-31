@@ -151,6 +151,8 @@ CLI 保留 guest 的非零退出碼。guest 成功但匯出遭拒、部分採納
 
 使用者在可信環境維護 `~/.config/capos/catalog.toml`，目錄須由本人擁有且權限為 700。也可用全域選項 `--config-dir /absolute/path` 指定私人目錄。catalog、capos 本身、helper、動態函式庫和映像須放在專案之外。請使用自己管理的可信安裝與固定映像，避免從待執行的專案載入 runtime。
 
+同一份 `capos.toml` 可以同時請求 VM 工具和 Apple Silicon 的原生助理。專案選擇 profile，明列需要的額外權限，私人 catalog 設定上限。例如，只有專案在 `[codex.tests]` 請求 `pty = "ask"`，而對應的私人 profile 也允許 `pty_tests = true` 並提供工具包時，Codex 才能提出 PTY 測試請求。每次執行仍須由你核准。設定與升級步驟見[原生 profile](codex.md#用-profile-直接啟動)。
+
 以下使用 Apple Silicon 的範例路徑。先在可信的 capOS checkout 執行 `nix develop -c just macos-rustfmt`。將範例中的路徑替換成實際絕對路徑。helper、libkrun 的位置見 `target/with-vm`。下文的 `capos` 指 `target/debug/capos`。
 
 ```toml
@@ -332,7 +334,14 @@ capos prune --expired --confirm   # 重新列出候選項目，等待終端確�
 
 把可信的 capos 執行檔連結至 `~/.local/bin/capos`，並將 [capos.sh](../integrations/direnv/capos.sh) 安裝到使用者的 `~/.config/direnv/lib/capos.sh`。也可以在 Home Manager 的 `imports` 加入 `(import /path/to/capOS/integrations/home-manager.nix { caposBin = "/opt/capos/target/debug/capos"; })`。私人 catalog 和核准紀錄由使用者管理。
 
-在可信專案的 `.envrc` 加入 `use capos`。先完成 capOS 的 plan 和 approve，再依 direnv 的提示分別核准 `.envrc` 與 `capos.toml`。整合使用 [require_allowed](https://direnv.net/man/direnv-stdlib.1.html) 追蹤相對路徑 `capos.toml`。缺少這個函式的舊版 direnv 只接受明列完整檔案內容的寫法，例如 `use capos 'codex = ["review"]'`。引號內文字加上一個換行必須與檔案逐位元組相符。兩種方式都需要 capOS 授權。
+在可信專案的 `.envrc` 加入 `use capos`。先完成 capOS 的 plan 和 approve，再依 direnv 的提示分別核准 `.envrc` 與 `capos.toml`。整合使用 [require_allowed](https://direnv.net/man/direnv-stdlib.1.html) 追蹤相對路徑 `capos.toml`。缺少這個函式的舊版 direnv 只接受明列完整檔案內容的寫法。假設專案只選用基本 Codex profile，對應的 `.envrc` 如下。
+
+```sh
+use capos '[codex]
+profile = "review"'
+```
+
+引號內文字加上一個換行必須與 `capos.toml` 逐位元組相符。兩種方式都需要 capOS 授權。
 
 Apple Silicon 可執行 `nix develop -c just macos-profile` 測試離線 VM，或用 `nix develop -c just macos-codex-native` 測試 [Codex profile](codex.md#用-profile-直接啟動)。兩者使用獨立的 HOME。若專案本身就是 capOS，請在專案外安裝一份可信的 capos 執行檔，指向專案內 `target` 的符號連結無法通過檢查。
 

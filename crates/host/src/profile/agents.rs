@@ -1,5 +1,5 @@
-//! Project files may name native presets. Only the private catalog can
-//! choose executables, authentication, preferences and export policy.
+//! A named preset supplies host policy. Narrow optional grants to the project
+//! request before producing a plan or passing the preset to a client.
 use super::*;
 use crate::changeset::Approval;
 use crate::codex::tools::DevTools;
@@ -17,6 +17,9 @@ pub(crate) struct CodexProfile {
     #[serde(default)]
     pub export_commits: bool,
     pub tools: Option<DevTools>,
+    // A test-only grant must never configure the agent's own shell.
+    #[serde(skip)]
+    pub test_tools: Option<DevTools>,
     #[serde(default)]
     pub socket_tests: bool,
     #[serde(default)]
@@ -49,24 +52,80 @@ pub(crate) struct ClaudeProfile {
     pub timeout: u64,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct CodexRequest {
+    tools: bool,
+    inherit_config: bool,
+    inherit_git_config: bool,
+    export_commits: bool,
+    tests: TestRequest,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct ClaudeRequest {
+    tests: TestRequest,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct TestRequest {
+    socket: Option<String>,
+    pty: Option<String>,
+}
+
+fn grant(key: &str, requested: bool, allowed: bool) -> Result<bool> {
+    ensure!(
+        !requested || allowed,
+        "{key} not granted by private catalog"
+    );
+    Ok(requested)
+}
+
+impl TestRequest {
+    fn resolve(&self, sockets: bool, pty: bool) -> Result<(bool, bool)> {
+        let ask = |key: &str, value: Option<&str>, allowed: bool| match value {
+            None => Ok(false),
+            Some("ask") => grant(key, true, allowed),
+            Some(_) => anyhow::bail!("capos.toml: {key} must be \"ask\" or omitted"),
+        };
+        Ok((
+            ask(
+                "tests.socket (socket_tests)",
+                self.socket.as_deref(),
+                sockets,
+            )?,
+            ask("tests.pty (pty_tests)", self.pty.as_deref(), pty)?,
+        ))
+    }
+}
+
 pub(super) trait Preset {
-    fn resolve(&mut self, hash: &mut Sha256, root: &Path) -> Result<&str>;
+    fn resolve(&mut self, request: toml::Table, hash: &mut Sha256, root: &Path) -> Result<&str>;
 }
 
 pub(super) fn resolve<T: Preset>(
-    requested: Vec<String>,
+    requested: NativeRequests,
     mut catalog: BTreeMap<String, T>,
     commands: &mut BTreeSet<String>,
     hash: &mut Sha256,
     root: &Path,
 ) -> Result<BTreeMap<String, T>> {
     let mut profiles = BTreeMap::new();
-    for id in requested {
+    for (id, request) in requested {
         ensure!(name(&id), "invalid native profile name");
+        // Serde also accepts a struct as a positional array. Require each
+        // test capability to be named explicitly in the project file.
+        if let Some(tests) = request.get("tests") {
+            ensure!(tests.is_table(), "capos.toml: tests must be a table");
+        }
         let mut preset = catalog
             .remove(&id)
             .with_context(|| format!("{id} is not in catalog or requested twice"))?;
-        let command = preset.resolve(hash, root)?;
+        let command = preset
+            .resolve(request, hash, root)
+            .with_context(|| format!("resolving profile {id}"))?;
         ensure!(
             name(command) && command != "capos" && commands.insert(command.to_owned()),
             "{id}: invalid or duplicate command"
@@ -98,7 +157,7 @@ fn executable(
 }
 
 impl Preset for CodexProfile {
-    fn resolve(&mut self, hash: &mut Sha256, root: &Path) -> Result<&str> {
+    fn resolve(&mut self, request: toml::Table, hash: &mut Sha256, root: &Path) -> Result<&str> {
         if let Some(model) = &self.model {
             ensure!(
                 !model.is_empty() && !model.chars().any(char::is_control),
@@ -141,8 +200,39 @@ impl Preset for CodexProfile {
                 "socket_tests or pty_tests requires a Codex tools bundle"
             );
         }
-        if let Some(tools) = &mut self.tools {
+        let requested: CodexRequest = request.try_into().context("capos.toml [codex]")?;
+        grant("tools", requested.tools, self.tools.is_some())?;
+        self.inherit_config = grant(
+            "inherit_config",
+            requested.inherit_config,
+            self.inherit_config,
+        )?;
+        self.inherit_git_config = grant(
+            "inherit_git_config",
+            requested.inherit_git_config,
+            self.inherit_git_config,
+        )?;
+        self.export_commits = grant(
+            "export_commits",
+            requested.export_commits,
+            self.export_commits,
+        )?;
+        ensure!(
+            requested.tools || !(self.inherit_git_config || self.export_commits),
+            "inherit_git_config and export_commits require tools = true in [codex]"
+        );
+        (self.socket_tests, self.pty_tests) =
+            requested.tests.resolve(self.socket_tests, self.pty_tests)?;
+        let tests = self.socket_tests || self.pty_tests;
+        if requested.tools || tests {
+            let tools = self.tools.as_mut().context("missing Codex tools")?;
             resolve_tools(tools, hash, root)?;
+            if tests {
+                self.test_tools = Some(tools.clone());
+            }
+        }
+        if !requested.tools {
+            self.tools = None;
         }
         Ok(&self.command)
     }
@@ -173,14 +263,23 @@ fn plan_tests(sockets: bool, pty: bool) {
 }
 
 impl Preset for ClaudeProfile {
-    fn resolve(&mut self, hash: &mut Sha256, root: &Path) -> Result<&str> {
+    fn resolve(&mut self, request: toml::Table, hash: &mut Sha256, root: &Path) -> Result<&str> {
         self.binary = executable(hash, root, &self.binary, self.timeout, self.max_requests)?;
         ensure!(
             (self.socket_tests || self.pty_tests) == self.tools.is_some(),
             "Claude tools require socket_tests or pty_tests and vice versa"
         );
-        if let Some(tools) = &mut self.tools {
-            resolve_tools(tools, hash, root)?;
+        let requested: ClaudeRequest = request.try_into().context("capos.toml [claude]")?;
+        (self.socket_tests, self.pty_tests) =
+            requested.tests.resolve(self.socket_tests, self.pty_tests)?;
+        if self.socket_tests || self.pty_tests {
+            resolve_tools(
+                self.tools.as_mut().context("missing Claude test tools")?,
+                hash,
+                root,
+            )?;
+        } else {
+            self.tools = None;
         }
         Ok(&self.command)
     }
@@ -218,8 +317,8 @@ impl CodexProfile {
             "Codex {id} as {}  native macOS  {:?}",
             self.command, self.binary
         );
+        plan_tests(self.socket_tests, self.pty_tests);
         if let Some(tools) = &self.tools {
-            plan_tests(self.socket_tests, self.pty_tests);
             if self.export_commits {
                 println!(
                     "  export_commits=true | read host branch and HEAD | save commit authors, messages and intermediate versions | apply updates branch and index after review"
@@ -236,6 +335,11 @@ impl CodexProfile {
             if let Some(vendor) = &tools.vendor {
                 println!("  read-only Cargo sources {vendor:?}");
             }
+        } else if let Some(tools) = &self.test_tools {
+            println!(
+                "  test runner only: tools {:?}, Cargo sources {:?}",
+                tools.bundle, tools.vendor
+            );
         }
         let limit = if self.tty && self.timeout.is_none() {
             let idle = self
@@ -254,7 +358,11 @@ impl CodexProfile {
             },
             self.tty,
             self.inherit_config,
-            self.model.as_deref().unwrap_or("inherited or default"),
+            self.model.as_deref().unwrap_or(if self.inherit_config {
+                "inherited or default"
+            } else {
+                "default"
+            }),
             self.max_requests
                 .map_or("unlimited".into(), |n| n.to_string())
         );

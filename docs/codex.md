@@ -37,7 +37,19 @@ target/debug/capos codex --native --subscription --inherit-config --project . --
 
 ## 用 profile 直接啟動
 
-本專案的 [capos.toml](../capos.toml) 請求 Codex 的 `review` 和 Claude 的 `read`。在專案外的 `~/.config/capos/catalog.toml` 加入以下設定，將兩個 `binary` 改成可信的絕對路徑。請在離開專案後用 `command -v codex` 和 `command -v claude` 查詢原本的啟動程式。原生 profile 不需要 VM 映像、helper 或 libkrun。
+專案的 `capos.toml` 選擇 profile 並列出要用的額外權限。私人 `~/.config/capos/catalog.toml` 決定每個 profile 使用的執行檔、登入方式和權限上限。只需使用基本 Codex 功能的專案可以這樣寫。
+
+```toml
+# 專案的 capos.toml
+[codex]
+profile = "review"
+```
+
+即使私人 catalog 提供工具包或允許測試，這份請求也只會取得 `review` 的基本設定。若要沿用主機的 Codex 偏好，請在專案的 `[codex]` 和私人的 `[codex.review]` 各加上 `inherit_config = true`。專案省略的額外權限預設關閉，要求超出私人設定的權限時，`capos plan` 會回報錯誤並拒絕整份請求。
+
+**從舊設定升級時**，`codex = ["review"]` 和 `claude = ["read"]` 仍可選用基本 profile。若原本依賴私人 catalog 自動帶入的工具、偏好、提交匯出或測試權限，請將對應陣列改成表格，逐項列出需要的功能。先處理舊核准下待審閱的變更集，再更新設定並重新核准。
+
+本專案的 [capos.toml](../capos.toml) 選用 Codex 的 `review` 和 Claude 的 `read`，並為 Codex 請求開發工具、偏好、提交匯出及逐次核准的測試。請先[準備工具包](#在-codex-使用-flake-的開發工具)，再將以下設定加入專案外的私人 catalog。把兩個 `binary` 和工具包路徑改成可信的絕對路徑。請在離開專案後用 `command -v codex` 和 `command -v claude` 查詢原本的啟動程式。原生 profile 不需要 VM 映像、helper 或 libkrun。
 
 ```toml
 [codex.review]
@@ -45,9 +57,17 @@ command = "codex"
 binary = "/opt/homebrew/bin/codex"
 subscription = true
 inherit_config = true
+inherit_git_config = true
+export_commits = true
+pty_tests = true
+socket_tests = true
 review = true
 tty = true
 idle_timeout = 3600
+
+[codex.review.tools]
+bundle = "/Users/USER/.config/capos/codex-tools"
+vendor = "/Users/USER/.config/capos/codex-vendor"
 
 [claude.read]
 command = "claude"
@@ -55,7 +75,9 @@ binary = "/opt/homebrew/bin/claude"
 tty = true
 ```
 
-Codex 設定等同於在專案根目錄執行 `capos codex --native --subscription --inherit-config --project . --review --tty`。可在私人設定加上 `model` 和 `max_requests`，預設不限制請求次數。[Claude 原生 profile](claude-code.md#從專案直接執行-claude) 使用鑰匙圈登入，提供唯讀工具。其他專案若只需要 Codex，專案檔寫 `codex = ["review"]` 即可。
+這份私人設定讓 Codex 使用 ChatGPT 訂閱，在專案副本工作，結束後由你審閱修改。可在 `[codex.review]` 加上 `model` 和 `max_requests`，預設不限制請求次數。[Claude 原生 profile](claude-code.md#從專案直接執行-claude) 使用鑰匙圈登入，提供唯讀工具。
+
+若只要跑 PTY 測試，可以從專案的 `[codex.tests]` 刪除 `socket = "ask"`，其他專案仍可依各自需求請求 socket。若要對所有選用 `review` 的專案關閉這項權限，請一併移除私人 `[codex.review]` 的 `socket_tests = true`。原先請求這項權限的專案須先調整設定才能重新核准。
 
 互動式 Codex 預設連續閒置 3600 秒後停止。`idle_timeout` 只適用於 `tty = true`，單位為秒，必須是正整數。終端輸入、輸出及自動畫面更新都會重新計時，因此有持續輸出的程式可以一直執行。若需要固定總時限，可改用 `timeout`（1 到 600 秒），兩者不能並用。已明列 `timeout` 的 profile 保留原本的總時限。非互動模式和 profile 的 `--check` 預設執行上限仍為 600 秒。
 
@@ -93,13 +115,7 @@ claude '檢查最近改動'
 nix develop -c just macos-codex-prepare
 ```
 
-在私人 catalog 加入以下區段，將路徑換成自己家目錄的絕對路徑。執行 `capos plan` 檢查工具包和原始碼的 Nix store 路徑，確認後用 `capos approve --fingerprint FINGERPRINT` 核准，再用 `direnv reload` 載入。
-
-```toml
-[codex.review.tools]
-bundle = "/Users/USER/.config/capos/codex-tools"
-vendor = "/Users/USER/.config/capos/codex-vendor"
-```
+在[私人 catalog 範例](#用-profile-直接啟動)的 `[codex.review.tools]` 指定 `bundle` 和 `vendor` 的絕對路徑，再於專案的 `[codex]` 設定 `tools = true`。執行 `capos plan` 檢查工具包和原始碼的 Nix store 路徑，確認後用 `capos approve --fingerprint FINGERPRINT` 核准，再用 `direnv reload` 載入。
 
 - 工具包從預設 devShell 的 `nativeBuildInputs`（含 `packages`）和 `buildInputs` 取得執行檔，另補 Git、Nix、編譯工具和 SDK。沙箱不會執行主機的 `shellHook`、匯入 direnv 環境變數或繼承主機 PATH。工具若依賴額外服務或 shell 設定，仍可能受限。
 - 在 Codex 直接跑 `just check`、`just guests` 或 `cargo test --locked -p capos-script`。Cargo 使用臨時 HOME 和獨立的 `CARGO_TARGET_DIR`，只能離線解析相依套件。沙箱可執行暫存建置產物。Nix 可執行 `nix-instantiate --parse flake.nix` 或 `nix eval --offline --expr '1+1'`，無法連線主機 daemon 或啟動 `nix develop`。
@@ -108,12 +124,12 @@ vendor = "/Users/USER/.config/capos/codex-vendor"
 
 ### 逐次核准需要 PTY 或 socket 的測試
 
-Apple Silicon 原生 profile 可用 capOS 的 MCP 工具 `cargo_test` 請求執行測試。先準備上面的工具包和離線相依套件，再於私人 catalog 的 `[codex.review]` 區段啟用需要的選項。兩項都預設關閉，專案的 `capos.toml` 無法自行啟用。[Claude Code](claude-code.md#從專案直接執行-claude) 有獨立設定。
+Apple Silicon 原生 profile 可用 capOS 的 MCP 工具 `cargo_test` 請求執行測試。先準備上面的工具包和離線相依套件，再於私人 catalog 的 `[codex.review]` 允許需要的測試類型，並在專案的 `[codex.tests]` 逐項填入 `"ask"`。省略的類型預設關閉。工具包可單獨提供給測試沙箱，專案可以省略 `[codex]` 的 `tools = true`，讓 Codex 的 shell 只使用基本工具。[Claude Code](claude-code.md#從專案直接執行-claude) 有獨立設定。
 
-| 私人 profile 設定 | `cargo_test` 請求 | 這次測試能做的事 |
-| --- | --- | --- |
-| `pty_tests = true` | 指定 `"pty": true` | 用 `openpty` 建立並操作自己的虛擬終端，不提供 socket |
-| `socket_tests = true` | 省略 `pty` 或指定 `false` | 使用暫存目錄的 Unix socket 和本機 TCP，不開放 PTY |
+| 私人 `[codex.review]` | 專案 `[codex.tests]` | `cargo_test` 請求 | 這次測試能做的事 |
+| --- | --- | --- | --- |
+| `pty_tests = true` | `pty = "ask"` | 指定 `"pty": true` | 用 `openpty` 建立並操作自己的虛擬終端，不提供 socket |
+| `socket_tests = true` | `socket = "ask"` | 省略 `pty` 或指定 `false` | 使用暫存目錄的 Unix socket 和本機 TCP，不開放 PTY |
 
 檢查 `capos plan`，重新核准並啟動新的工作階段。即使兩項都啟用，每次請求也只選一種權限。`tty = true` 控制助理的互動介面，測試要建立自己的終端仍須另外請求 PTY。
 
@@ -138,7 +154,7 @@ Apple Silicon 原生 profile 可用 capOS 的 MCP 工具 `cargo_test` 請求執�
 
 ### 沿用 Git 作者身分和偏好
 
-已設定 `[codex.review.tools]` 時，可在私人 catalog 的 **`[codex.review]`** 區段加上 `inherit_git_config = true`，再檢查 `capos plan` 並重新核准。這個選項預設關閉，和匯入 Codex 偏好的 `inherit_config` 分開。啟用後，Codex 能讀到你的姓名和 email，推論時可能將它們傳給 OpenAI。
+在私人 catalog 的 `[codex.review]` 和專案的 `[codex]` 都加上 `inherit_git_config = true`。專案還須請求 `tools = true`，私人設定須提供 `[codex.review.tools]`。檢查 `capos plan` 並重新核准。這個選項預設關閉，和匯入 Codex 偏好的 `inherit_config` 分開。啟用後，Codex 能讀到你的姓名和 email，推論時可能將它們傳給 OpenAI。
 
 每次啟動時，capOS 依序讀取 `$XDG_CONFIG_HOME/git/config`（預設 `~/.config/git/config`）和 `~/.gitconfig`，相同欄位以後者為準。支援 Home Manager 指向 Nix store 的設定檔連結。只將 `user.name`、`user.email`、`init.defaultBranch`、`pull.rebase` 寫入暫存 HOME，不展開 `include` 或 `includeIf`。專案的 `.git/config`、alias、hooks、憑證、簽章金鑰和外部程式設定都不會匯入。
 
@@ -146,7 +162,7 @@ Apple Silicon 原生 profile 可用 capOS 的 MCP 工具 `cargo_test` 請求執�
 
 ### 一起匯出 Git 提交歷史
 
-在私人 catalog 的 `[codex.review]` 區段加入 `export_commits = true`。需要 `review = true` 和 `[codex.review.tools]`。先處理舊變更集，再檢查 `capos plan`、重新核准並啟動新的 Codex。此選項與 `inherit_git_config` 獨立。
+在私人 catalog 的 `[codex.review]` 和專案的 `[codex]` 都加入 `export_commits = true`。私人設定須有 `review = true` 和 `[codex.review.tools]`，專案須請求 `tools = true`。先處理舊變更集，再檢查 `capos plan`、重新核准並啟動新的 Codex。此選項與 `inherit_git_config` 獨立。
 
 在沙箱內使用 `git commit` 拆分修改，保留最初的快照，完成後用 `/exit` 離開。回到主機執行以下命令。
 

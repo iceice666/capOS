@@ -355,7 +355,10 @@ mod tests {
         }
         let bundle = fs::canonicalize(std::env::var("CAPOS_CODEX_TOOLS")?)?;
         let sources = vendor.map_or_else(String::new, |path| format!("vendor={path:?}"));
-        fs::write(project.join("capos.toml"), "codex=['review']")?;
+        fs::write(
+            project.join("capos.toml"),
+            "[codex]\nprofile='review'\n[codex.tests]\nsocket='ask'\npty='ask'",
+        )?;
         fs::write(
             private.join("catalog.toml"),
             format!(
@@ -370,7 +373,7 @@ mod tests {
             agent: "Codex",
             approval,
             config,
-            tools: preset.tools.unwrap(),
+            tools: preset.test_tools.unwrap(),
             sockets: preset.socket_tests,
             pty: preset.pty_tests,
             check: false,

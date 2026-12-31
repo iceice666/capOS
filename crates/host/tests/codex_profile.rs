@@ -6,6 +6,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+const REVIEW: &str = "[codex]\nprofile = 'review'\n";
+const WITH_CONFIG: &str = "[codex]\nprofile = 'review'\ninherit_config = true\n";
+
 const CLIENT: &str = r#"#!/bin/sh
 set -eu
 test ! -e "$CODEX_HOME/auth.json"
@@ -65,7 +68,7 @@ impl Fixture {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir(&private).unwrap();
         fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(root.join("capos.toml"), "codex = [\"review\"]\n").unwrap();
+        fs::write(root.join("capos.toml"), WITH_CONFIG).unwrap();
         fs::write(root.join("notes"), "original\n").unwrap();
         fs::write(&binary, CLIENT).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
@@ -147,6 +150,7 @@ timeout = 15
     }
 
     fn review_session(&self, script: &str, timing: &str) -> Command {
+        fs::write(self.root.join("capos.toml"), REVIEW).unwrap();
         fs::write(&self.binary, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
         fs::write(
             self.private.join("catalog.toml"),
@@ -208,6 +212,11 @@ review = true
             "[user]\nname = Host Reviewer\nemail = host@example.invalid\n",
         )
         .unwrap();
+        fs::write(
+            self.root.join("capos.toml"),
+            format!("{WITH_CONFIG}tools = true\nexport_commits = true\n"),
+        )
+        .unwrap();
         self.git(&["init", "-q", "--template=", "-b", "host-branch"]);
         fs::write(self.root.join("unrelated"), "tracked\n").unwrap();
         self.git(&["add", "--all"]);
@@ -238,7 +247,8 @@ git commit -qm 'first revision' -m 'Keep the body.' -- notes
             ),
         )
         .unwrap();
-        self.authorize();
+        let plan = self.authorize();
+        assert!(plan.contains("export_commits=true"), "{plan}");
         self.ok(&["codex", "--profile", "review", "--check"]);
         self.ok(&["diff", "latest"])
     }
@@ -339,6 +349,11 @@ fn git_preferences_only_reach_an_approved_opt_in_session() {
     fs::write(repo.join("config"), local).unwrap();
     let policy = f.private.join("catalog.toml");
     let original = fs::read_to_string(&policy).unwrap();
+    let catalog = format!(
+        "{original}inherit_git_config = true\n[codex.review.tools]\nbundle = \"{}\"\n",
+        bundle.display()
+    );
+    fs::write(&policy, &catalog).unwrap();
     for inherit in [false, true] {
         let expected = if inherit {
             r#"
@@ -366,16 +381,11 @@ done
 {expected}"#
         );
         fs::write(&f.binary, script).unwrap();
-        let opt_in = if inherit {
-            "inherit_git_config = true"
-        } else {
-            ""
-        };
-        let catalog = format!(
-            "{original}{opt_in}\n[codex.review.tools]\nbundle = \"{}\"\n",
-            bundle.display()
-        );
-        fs::write(&policy, &catalog).unwrap();
+        fs::write(
+            f.root.join("capos.toml"),
+            format!("{WITH_CONFIG}tools = true\ninherit_git_config = {inherit}\n"),
+        )
+        .unwrap();
         let plan = f.authorize();
         assert!(
             plan.contains(&format!("inherit_git_config={inherit}")),
@@ -1065,6 +1075,9 @@ fn project_can_only_request_named_catalog_profiles() {
         "[codex.review]\nbinary = '/bin/sh'",
         "codex = ['review']\n[tools]\nbundle = '/tmp'",
         "codex = ['review']\nsubscription = false",
+        "[codex]\nprofile = 'review'\nbinary = '/bin/sh'",
+        "[codex]\nprofile = 'review'\nsubscription = false",
+        "[codex]\nprofile = 'review'\ntools = { bundle = '/tmp' }",
     ] {
         fs::write(f.root.join("capos.toml"), request).unwrap();
         let output = f.cli().arg("plan").output().unwrap();
@@ -1073,8 +1086,120 @@ fn project_can_only_request_named_catalog_profiles() {
 }
 
 #[test]
+fn a_project_cannot_request_capabilities_outside_the_private_profile() {
+    let f = Fixture::new();
+    let policy = f.private.join("catalog.toml");
+    let original = fs::read_to_string(&policy).unwrap();
+    fs::write(&policy, original.replace("inherit_config = true", "")).unwrap();
+    for key in [
+        "tools",
+        "inherit_config",
+        "inherit_git_config",
+        "export_commits",
+    ] {
+        fs::write(f.root.join("capos.toml"), format!("{REVIEW}{key} = true\n")).unwrap();
+        rejected(f.cli().arg("plan").output().unwrap(), key);
+    }
+}
+
+#[test]
+fn git_access_requires_direct_tools_even_when_the_catalog_allows_it() {
+    let f = Fixture::new();
+    let policy = f.private.join("catalog.toml");
+    let original = fs::read_to_string(&policy).unwrap();
+    fs::write(
+        policy,
+        format!("{original}inherit_git_config=true\nexport_commits=true\n[codex.review.tools]\nbundle='/unavailable'\n"),
+    )
+    .unwrap();
+    for key in ["inherit_git_config", "export_commits"] {
+        fs::write(f.root.join("capos.toml"), format!("{REVIEW}{key} = true\n")).unwrap();
+        rejected(f.cli().arg("plan").output().unwrap(), "tools");
+    }
+}
+
+#[test]
+fn expanding_a_project_request_invalidates_the_approved_wrapper() {
+    let f = Fixture::new();
+    for request in ["codex = ['review']", REVIEW] {
+        fs::write(f.root.join("capos.toml"), request).unwrap();
+        let plan = f.authorize();
+        assert!(plan.contains("inherit_config=false"), "{plan}");
+        let wrapper = PathBuf::from(f.ok(&["activate"])).join("capos-codex");
+        fs::write(f.root.join("capos.toml"), WITH_CONFIG).unwrap();
+        rejected(f.cli().arg("activate").output().unwrap(), "stale");
+        rejected(
+            f.command(&wrapper).arg("--check").output().unwrap(),
+            "stale",
+        );
+        f.approve();
+        rejected(
+            f.command(&wrapper).arg("--check").output().unwrap(),
+            "inactive wrapper",
+        );
+    }
+}
+
+#[test]
+fn socket_tests_and_other_private_grants_stay_off_until_requested() {
+    let f = Fixture::new();
+    let policy = f.private.join("catalog.toml");
+    let original = fs::read_to_string(&policy).unwrap();
+    // Unused host bundles can be unavailable on this machine.
+    let grants = "socket_tests=true\npty_tests=true";
+    fs::write(
+        policy,
+        format!(
+            r#"{original}{grants}
+inherit_git_config=true
+export_commits=true
+[codex.review.tools]
+bundle='/unavailable'
+[claude.read]
+command='claude'
+binary='/bin/sh'
+tty=false
+{grants}
+[claude.read.tools]
+bundle='/unavailable'
+"#
+        ),
+    )
+    .unwrap();
+    let codex = CLIENT.replace(
+        r#"/usr/bin/grep -Fq 'model_reasoning_effort = "high"' "$CODEX_HOME/config.toml""#,
+        r#"
+test -z "${CARGO_TARGET_DIR-}"
+test ! -e .git
+if /usr/bin/grep -Eq 'model_reasoning_effort|cargo_test' "$CODEX_HOME/config.toml"; then exit 32; fi
+"#,
+    );
+    fs::write(&f.binary, codex).unwrap();
+    for project in [
+        "codex=['review']\nclaude=['read']\n".to_owned(),
+        format!("{REVIEW}[claude]\nprofile='read'\n"),
+    ] {
+        fs::write(f.root.join("capos.toml"), project).unwrap();
+        let plan = f.authorize();
+        assert!(plan.contains("inherit_config=false"), "{plan}");
+        for extra in [
+            "offline development tools",
+            "MCP cargo_test",
+            "socket_tests=true",
+            "pty_tests=true",
+            "export_commits=true",
+            "inherit_git_config=true",
+        ] {
+            assert!(!plan.contains(extra), "{plan}");
+        }
+        f.ok(&["codex", "--profile", "review", "--check"]);
+    }
+}
+
+#[test]
 fn tool_grants_require_a_nix_store_output_outside_the_project() {
     let f = Fixture::new();
+    fs::write(f.root.join("capos.toml"), format!("{REVIEW}tools = true\n")).unwrap();
     let catalog = f.private.join("catalog.toml");
     let original = fs::read_to_string(&catalog).unwrap();
     for (path, reason) in [
@@ -1144,7 +1269,7 @@ fn approved_cli_names_shadow_installed_tools_and_recheck_authorization() {
     fs::write(f.root.join("ignored"), "excluded").unwrap();
     fs::write(
         f.root.join("capos.toml"),
-        "codex = ['review']\nclaude = ['read']\n",
+        format!("{WITH_CONFIG}\n[claude]\nprofile = 'read'\n"),
     )
     .unwrap();
     let policy = f.private.join("catalog.toml");
@@ -1236,6 +1361,25 @@ fn socket_tests_and_pty_tests_require_private_approved_tools() {
         fs::write(&catalog, &profile).unwrap();
         fs::write(f.root.join("capos.toml"), &project).unwrap();
         assert!(!f.ok(&["plan"]).contains("MCP cargo_test"));
+        fs::write(
+            f.root.join("capos.toml"),
+            format!("[{key}]\nprofile='test'\ntests=['ask','ask']\n"),
+        )
+        .unwrap();
+        rejected(
+            f.cli().arg("plan").output().unwrap(),
+            "tests must be a table",
+        );
+        let request = format!("[{key}]\nprofile='test'\n[{key}.tests]\n");
+        for (invalid, reason) in [
+            ("pty='always'", "ask"),
+            ("pty={ask={}}", "capos.toml"),
+            ("socket=true", "capos.toml"),
+            ("orbstack='ask'", "capos.toml"),
+        ] {
+            fs::write(f.root.join("capos.toml"), format!("{request}{invalid}\n")).unwrap();
+            rejected(f.cli().arg("plan").output().unwrap(), reason);
+        }
         for grant in ["socket_tests", "pty_tests"] {
             fs::write(
                 f.root.join("capos.toml"),
@@ -1243,6 +1387,13 @@ fn socket_tests_and_pty_tests_require_private_approved_tools() {
             )
             .unwrap();
             rejected(f.cli().arg("plan").output().unwrap(), grant);
+            let capability = grant.strip_suffix("_tests").unwrap();
+            fs::write(
+                f.root.join("capos.toml"),
+                format!("{request}{capability}='ask'\n"),
+            )
+            .unwrap();
+            rejected(f.cli().arg("plan").output().unwrap(), capability);
             fs::write(f.root.join("capos.toml"), &project).unwrap();
             fs::write(&catalog, format!("{profile}{grant}=true\n")).unwrap();
             rejected(f.cli().arg("plan").output().unwrap(), grant);
@@ -1263,6 +1414,7 @@ fn check_test_bridge(sockets: bool, pty: bool) {
     let f = Fixture::new();
     let bundle = PathBuf::from(std::env::var_os("CAPOS_CODEX_TOOLS").unwrap());
     let claude = f.tmp.path().join("claude");
+    let direct_tools = sockets && pty;
     let socket_result = if sockets {
         "socket tests disabled during --check"
     } else {
@@ -1291,6 +1443,12 @@ case "$answer" in *'@PTY_RESULT@'*) ;; *) echo "$answer" >&2; exit 25;; esac
 socket=$(/usr/bin/sed -n 's/^args = \["test-mcp", "\(.*\)"\]$/\1/p' "$CODEX_HOME/config.toml")
 test -n "$socket"
 /usr/bin/grep -Fq 'tools.cargo_test.approval_mode = "approve"' "$CODEX_HOME/config.toml"
+if test {direct_tools} = true; then
+    test -n "$CARGO_TARGET_DIR"
+else
+    test -z "${{CARGO_TARGET_DIR-}}"
+    test ! -e .git
+fi
 test "$(/usr/bin/grep -Fc 'omit pty' "$CODEX_HOME/AGENTS.md")" = {socket_count}
 test "$(/usr/bin/grep -Fc 'pty=true' "$CODEX_HOME/AGENTS.md")" = {pty_count}
 {bridge}"#,
@@ -1316,22 +1474,11 @@ done
     fs::write(&f.binary, codex_client).unwrap();
     fs::write(&claude, claude_client).unwrap();
     fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(
-        f.root.join("capos.toml"),
-        "codex=['review']\nclaude=['read']\n",
-    )
-    .unwrap();
     fs::write(f.root.join("CLAUDE.md"), "untrusted").unwrap();
     fs::write(f.root.join(".mcp.json"), "untrusted").unwrap();
     let catalog = f.private.join("catalog.toml");
     let policy = fs::read_to_string(&catalog).unwrap();
-    let mut grants = String::new();
-    if sockets {
-        grants.push_str("socket_tests=true\n");
-    }
-    if pty {
-        grants.push_str("pty_tests=true\n");
-    }
+    let grants = "socket_tests=true\npty_tests=true";
     fs::write(
         catalog,
         format!(
@@ -1350,7 +1497,25 @@ bundle={bundle:?}
         ),
     )
     .unwrap();
+    let project = f.root.join("capos.toml");
+    let mut requests = String::new();
+    if sockets {
+        requests.push_str("socket='ask'\n");
+    }
+    if pty {
+        requests.push_str("pty='ask'\n");
+    }
+    fs::write(
+        project,
+        format!("{WITH_CONFIG}tools={direct_tools}\n[codex.tests]\n{requests}[claude]\nprofile='read'\n[claude.tests]\n{requests}"),
+    )
+    .unwrap();
     let plan = f.authorize();
+    assert_eq!(
+        plan.contains("offline development tools"),
+        direct_tools,
+        "{plan}"
+    );
     assert_eq!(
         plan.matches("socket_tests=true").count(),
         usize::from(sockets) * 2

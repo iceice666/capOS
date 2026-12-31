@@ -172,12 +172,12 @@ pub fn run(config: Option<PathBuf>, mut options: Options) -> Result<ExitCode> {
         let root = options.project.unwrap_or_else(|| ".".into());
         let (profile, approval) =
             Profile::load(config.clone(), root)?.codex(&name, options.activation.as_deref())?;
-        if profile.socket_tests || profile.pty_tests {
+        if let Some(tools) = profile.test_tools {
             test_config = Some(TestConfig {
                 agent: "Codex",
                 config: config.clone(),
                 approval: approval.clone(),
-                tools: profile.tools.clone().context("missing test tools")?,
+                tools,
                 sockets: profile.socket_tests,
                 pty: profile.pty_tests,
                 check: options.check,
@@ -404,18 +404,21 @@ impl Codex {
         fs::write(config.join("config.toml"), settings)?;
         sandbox.idle_timeout = self.idle_timeout;
         sandbox.policy.push_str(POLICY);
+        let mut guidance = String::new();
         if let Some(tools) = &self.tools {
             tools.configure(&mut sandbox, &scratch)?;
-            let mut guidance = include_str!("codex/tools.md").to_owned();
-            if let Some(tests) = &self.test_config {
-                guidance.push_str("Use the capos cargo_test MCP tool to request one offline run. Supply args after cargo test. Only the user may approve. Never retry a denied request without asking.\n");
-                if tests.sockets {
-                    guidance.push_str("For tests needing local sockets, omit pty.\n");
-                }
-                if tests.pty {
-                    guidance.push_str("For interactive tests needing a pseudo-terminal, set pty=true. This run has no socket access.\n");
-                }
+            guidance.push_str(include_str!("codex/tools.md"));
+        }
+        if let Some(tests) = &self.test_config {
+            guidance.push_str("Use the capos cargo_test MCP tool to request one offline run. Supply args after cargo test. Only the user may approve. Never retry a denied request without asking.\n");
+            if tests.sockets {
+                guidance.push_str("For tests needing local sockets, omit pty.\n");
             }
+            if tests.pty {
+                guidance.push_str("For interactive tests needing a pseudo-terminal, set pty=true. This run has no socket access.\n");
+            }
+        }
+        if !guidance.is_empty() {
             fs::write(config.join("AGENTS.md"), guidance)?;
         }
         if let Some(helper) = code_mode_host(&self.binary) {
