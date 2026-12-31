@@ -111,10 +111,21 @@ use capos
 | `just guests` | 將 Wasm 元件建置到 `target/guests/` |
 | `just test` | 執行 Rust 測試 |
 | `just check` | 檢查格式，並對工作區和 Wasm 元件執行 Clippy |
+| `just host-test` | 在主機驗收已套用的修改，要求 Linux VM 實際開機 |
 
 主機與元件的介面定義在 [wit/capos.wit](wit/capos.wit)。[腳本解析器](crates/script/) 也用於預測腳本會要求哪些能力，實際權限由[主機端處理器](crates/host/src/handlers/) 在每次操作時檢查。
 
-Linux 上可用 `cargo test -p capos --test vm -- --nocapture` 查看 VM 測試是否因缺少 KVM、libkrun 或根檔案系統而跳過。Apple Silicon 上請先[準備 Homebrew 和 libkrun](probes/macos/README.md)，再用 `just macos-vm-test` 建置並測試 VM。另見 [VM 效能測量](docs/vm-benchmarks.md)。
+### 在主機驗收已套用的修改
+
+確認信任目前工作區的程式碼後，在 **capOS 沙箱外**的終端機，從專案根目錄執行下列指令。驗收期間請避免同時重建 `target/debug/capos`，以免執行檔變更導致核准指紋失效。
+
+```sh
+nix develop -c just host-test
+```
+
+Apple Silicon 需先[準備 Homebrew 和 libkrun](probes/macos/README.md)。Linux 需要能讀寫 `/dev/kvm`。指令會執行 `just check`、準備 VM、確認 guest 的 `uname -s` 回傳 `Linux`，再以單執行緒跑預設 Rust 測試。建置腳本和測試程式會直接在主機執行，無需修改 `capos.toml` 或授予助理額外權限。
+
+驗收時設定 `CAPOS_REQUIRE_VM=1`，缺少 VM 執行條件就會失敗。標記為 `#[ignore]` 的選用測試仍會略過。一般 `just test` 保留原有的跳過行為，可用 `cargo test -p capos --test vm -- --nocapture` 查看原因。另見 [VM 效能測量](docs/vm-benchmarks.md)。
 
 ## 授權條款
 

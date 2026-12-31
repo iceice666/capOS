@@ -2,7 +2,7 @@
 
 **目標**是讓開發者用同一份 `capos plan` 核對工具可讀的目錄和可連線的服務。例如，查詢套件版本的 app 可向指定 registry 送出 GET，負責建置的 app 繼續離線。
 
-[專案 app](../crates/host/src/profile.rs) 預設離線，核准後由主機限制 HTTPS 目的地。完整設定和操作步驟見[專案工具文件](../docs/general-purpose-execution.md#只讓指定-app-使用-https)。Linux KVM 和 Apple Silicon 實機驗收尚未完成。
+[專案 app](../crates/host/src/profile.rs) 預設離線，核准後由主機限制 HTTPS 目的地。完整設定和操作步驟見[專案工具文件](../docs/general-purpose-execution.md#只讓指定-app-使用-https)。Apple Silicon 實機驗收通過，Linux KVM 待驗收。
 
 ## 設定
 
@@ -60,4 +60,6 @@ methods = ["GET"]
 | `cargo test -p capos --test proxy -- --test-threads=1` | 獨立 socket 沙箱 17 項通過。測試服務收到前綴與子路徑的 GET，拒絕的請求及重新導向後的越界請求均未到達 |
 | `cargo test -p capos --test vm app_https -- --nocapture` | 1 項跳過，缺少 `CAPOS_LIBKRUN`，沒有啟動 VM |
 
-目前已分別驗證 CLI 到 helper 的授權傳遞，以及主機代理到本機服務的請求。仍須在具備映像、libkrun 和虛擬化權限的 Apple Silicon 與 Linux KVM 主機完成實機驗收。
+同日在 Apple Silicon 主機上補跑 `76d6b44` 的測試。11 項 profile 測試（含 2 項 PTY 審閱）和 17 項 proxy 測試通過。`just macos-vm-test` 通過 39 項 VM 測試及 CLI 檢查，沒有跳過。可用[主機驗收指令](../README.md#在主機驗收已套用的修改)重跑 Rust 測試。
+
+其中 `app_https_checks_each_request_and_drops_the_proxy_on_the_next_boot` 透過 libkrun 啟動三次 Linux VM。第一次只有核准路徑的 GET 送達本機服務，第二次離線開機未沿用代理或 CA，第三次重新導向到範圍外的請求收到 403。CLI 授權傳遞由 profile 測試的模擬 helper 驗證。Linux KVM 尚待實測。

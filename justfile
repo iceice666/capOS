@@ -14,6 +14,33 @@ guests:
 test:
     cargo test
 
+# Run reviewed changes on the host, including real microVM tests.
+host-test: check
+    #!/bin/bash
+    set -euo pipefail
+    export CARGO_TARGET_DIR="$PWD/target"
+    case "$(uname -sm)" in
+        "Darwin arm64")
+            just macos
+            runner=target/with-vm
+            ;;
+        Linux\ *)
+            cargo build --locked -p capos
+            runner=env
+            ;;
+        *)
+            echo "Host tests require Apple Silicon macOS or Linux with KVM" >&2
+            exit 1
+            ;;
+    esac
+    guest=$("$runner" target/debug/capos exec -- uname -s)
+    if [[ "$guest" != Linux ]]; then
+        echo "Expected Linux from the guest, got '$guest'" >&2
+        exit 1
+    fi
+    echo "Linux guest booted. Running host tests with CAPOS_REQUIRE_VM=1."
+    CAPOS_REQUIRE_VM=1 "$runner" cargo test --locked --no-fail-fast -- --test-threads=1
+
 fmt:
     cargo fmt --all
 
@@ -47,7 +74,7 @@ macos: macos-vm guests
 # Exercise the same runtime used by target/capos.
 [macos]
 macos-vm-test: macos
-    target/with-vm cargo test -p capos --test vm -- --nocapture --test-threads=1
+    CAPOS_REQUIRE_VM=1 target/with-vm cargo test -p capos --test vm -- --nocapture --test-threads=1
     ./probes/macos/check-cli.sh
 
 # Keep the formatter and its compiler dependencies out of the default image.

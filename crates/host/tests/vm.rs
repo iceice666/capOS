@@ -2,7 +2,8 @@
 //!
 //! Set `CAPOS_LIBKRUN` and `CAPOS_ROOTFS`. Linux also needs KVM and
 //! Apple Silicon needs a signed helper. Without the variables the
-//! tests print that they are skipped and pass.
+//! tests normally print that they are skipped and pass. Host acceptance
+//! runs set CAPOS_REQUIRE_VM=1 to fail instead.
 #![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 
 mod common;
@@ -22,20 +23,22 @@ use common::Upstream;
 
 fn executor_with_timeout(timeout: Duration) -> Option<VmExecutor> {
     let helper = PathBuf::from(env!("CARGO_BIN_EXE_capos"));
+    let config = VmConfig::from_env(helper);
     #[cfg(target_os = "linux")]
-    let usable_kvm = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/kvm")
-        .is_ok();
-    match VmConfig::from_env(helper) {
-        #[cfg(target_os = "linux")]
-        Ok(_) if !usable_kvm => {
-            eprintln!("skipped: /dev/kvm cannot be opened");
-            None
-        }
+    let config = config.and_then(|config| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .map_err(|e| format!("cannot open /dev/kvm: {e}"))?;
+        Ok(config)
+    });
+    match config {
         Ok(config) => Some(VmExecutor::new(VmConfig { timeout, ..config })),
         Err(why) => {
+            if std::env::var("CAPOS_REQUIRE_VM").as_deref() == Ok("1") {
+                panic!("VM required: {why}");
+            }
             eprintln!("skipped: {why}");
             None
         }
@@ -1672,10 +1675,20 @@ test "$(post "$url/v1/messages")" = 403
         assert!(output.status.success(), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stdout).contains("capos-inference-ok"));
         assert!(!stderr.contains("host-only-test-key") && !stderr.contains("prompt"));
+        // The CLI logs only the outcome, even for a request over the limit.
+        let mut requests = stderr
+            .lines()
+            .filter(|line| line.starts_with("request from exec on Claude inference "))
+            .rev();
         assert!(
-            stderr.contains("inference request limit reached"),
+            requests.next().is_some_and(|s| s.ends_with(": denied")),
             "{stderr}"
         );
+        assert!(
+            requests.next().is_some_and(|s| s.ends_with(": ok")),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("inference request limit reached"));
         assert_eq!(stderr.contains("saved change set"), !streaming);
         assert_eq!(
             std::fs::read_to_string(project.join("notes.txt")).unwrap(),

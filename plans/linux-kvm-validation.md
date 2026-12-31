@@ -1,6 +1,6 @@
 # 下一個里程碑：Linux KVM 實機驗收
 
-提案日期 2026-12-31 · 狀態：待實作
+提案日期 2026-12-31 · 已加入 VM 測試嚴格模式，待 Linux KVM 驗收
 
 **目標**是讓維護者在一台 x86_64 Linux 主機上，用 `just linux-vm-test` 確認 capOS 真的啟動了 VM、拒絕未授權的操作，且只把核准的修改寫回主機。再用同一台主機量出單次執行、快取與批次執行的成本，供開發者選擇工作流程。
 
@@ -8,14 +8,15 @@
 
 [通用執行環境提案](../docs/general-purpose-execution.md) 已列出持久化前要驗證的問題。[現有量測](../docs/vm-benchmarks.md) 顯示，Apple Silicon 上的合成 Cargo 專案在快取命中時，建置時間中位數從 574.1 ms 降至 342.5 ms。Linux 尚無對應結果，而且 Linux 透過目錄描述符分享工作區，與 macOS 建立副本的方式不同。
 
-目前 [VM 測試](../crates/host/tests/vm.rs) 在無法開啟 `/dev/kvm` 或缺少設定時會印出 `skipped` 並提早返回。即使 Cargo 顯示通過，維護者仍得逐行確認是否實際開機。先讓實機驗收有明確的失敗訊號，才能重複驗證後續改動。
+一般 [VM 測試](../crates/host/tests/vm.rs) 在無法開啟 `/dev/kvm` 或缺少設定時會印出 `skipped` 並提早返回。目前可用跨平台的 [`just host-test`](../README.md#在主機驗收已套用的修改) 暫時驗收。它會確認 guest 開機並設置 `CAPOS_REQUIRE_VM=1`，讓缺少執行條件的 VM 測試失敗。Apple Silicon 已驗證缺少 `CAPOS_LIBKRUN` 或 `CAPOS_ROOTFS` 時的行為。
 
 ## 交付順序
 
 ### 1. 新增 Linux 專用的驗收指令
 
 - [ ] 在 [justfile](../justfile) 加入 `linux-vm-test`，沿用 [Linux devShell](../flake.nix) 提供的 `CAPOS_LIBKRUN` 和 `CAPOS_ROOTFS`。先用 `capos exec -- uname -s` 確認 guest 回傳 `Linux`，再以單執行緒跑完整的 `vm` 整合測試。
-- [ ] 在 `executor_with_timeout` 加入測試專用的 `CAPOS_REQUIRE_VM=1`。驗收指令開啟此模式，原本會跳過的分支一律報錯並說明原因。一般 `cargo test` 保留既有行為。分開列出實機測試、模擬 helper 測試與跳過項目。
+- [x] 在 `executor_with_timeout` 加入測試專用的 `CAPOS_REQUIRE_VM=1`。驗收指令開啟此模式，原本會跳過的分支一律報錯並說明原因。一般 `cargo test` 保留既有行為。
+- [ ] 分開列出實機測試、模擬 helper 測試與跳過項目。
 - [ ] 缺少任一必要環境變數或無權開啟 KVM 時，驗收指令須以非零狀態結束，一般測試仍回報跳過。設定齊全但映像開機失敗時，兩種模式都須報錯。
 
 ### 2. 在同一入口驗證工作區與撤權
