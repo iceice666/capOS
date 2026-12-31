@@ -110,12 +110,12 @@ macos-codex-tools:
         cargo test -p capos --test codex_profile git_preferences_only_reach_an_approved_opt_in_session -- --ignored --exact && \
         cargo test -p capos --test codex_profile history_ -- --ignored --test-threads=1
 
-# Run tests in the single-use sandbox with the local macos-codex-prepare outputs.
+# Exercise separate PTY and socket sandboxes with the macos-codex-prepare outputs.
 [macos]
 macos-socket-tests:
     export CAPOS_CODEX_TOOLS="$HOME/.config/capos/codex-tools" CAPOS_CODEX_VENDOR="$HOME/.config/capos/codex-vendor" && \
         cargo test -p capos --offline --bin capos -- --include-ignored --test-threads=1 \
-            native::socket_tests:: native::test_runner:: native::test_mcp:: && \
+            native::test_broker:: native::test_runner:: native::test_mcp:: && \
         cargo test -p capos --offline --test codex_profile socket_tests -- --include-ignored
 
 # Test the installed macOS client with dummy credentials and no upstream.

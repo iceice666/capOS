@@ -44,4 +44,4 @@ capos prune --expired --confirm
 | `just check` | 格式與工作區、Wasm guest 的 Clippy 通過 |
 | `cargo test -p capos --bin capos changeset::` | 15 項通過，涵蓋時間邊界、時鐘回撥、確認輸入、逐筆重驗、部分完成與移除失敗 |
 | `cargo test -p capos --test prune -- --skip pty_` | 3 項通過，涵蓋跨專案預覽、舊標頭、提交歷史、可疑檔案、無終端與目錄權限 |
-| `cargo test -p capos --test prune pty_` | 待驗收。沙箱無法開啟 PTY，`openpty` 回傳 -1。需在有 PTY 的主機驗證互動同意、取消與 EOF、確認期間的跨程序異動 |
+| `cargo test -p capos --test prune pty_` | 3 項在主機及[獨立 PTY 測試沙箱](../docs/codex.md#逐次核准需要-pty-或-socket-的測試)均通過，涵蓋互動同意、預設拒絕、取消與 EOF、確認期間的跨程序異動 |

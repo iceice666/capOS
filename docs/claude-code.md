@@ -10,9 +10,9 @@
 
 正式執行會開放 macOS 登入鑰匙圈，提示與專案內容可能傳給 Anthropic。要離線測試可用 `capos claude --profile read --check`，不使用鑰匙圈。離開專案後，direnv 會還原 PATH。
 
-如要[逐次核准需要 socket 的測試](codex.md#逐次核准需要-socket-的測試)，可在私人 catalog 的 `[claude.read]` 加上 `socket_tests = true`，並在 `[claude.read.tools]` 填入與 Codex 工具包相同的 `bundle` 和 `vendor` 絕對路徑，再檢查計畫並重新核准。這個選項獨立於 Codex，預設關閉。
+如要[逐次核准需要 PTY 或 socket 的測試](codex.md#逐次核准需要-pty-或-socket-的測試)，可在私人 catalog 的 `[claude.read]` 按需加上 `pty_tests = true` 或 `socket_tests = true`，並在 `[claude.read.tools]` 填入與 Codex 工具包相同的 `bundle` 和 `vendor` 絕對路徑，再檢查計畫並重新核准。兩項都獨立於 Codex，預設關閉。
 
-Claude Code 的 `--safe-mode` 會停用 MCP。開啟此選項後，capOS 改用 `--restricted`、空白設定來源及 `--strict-mcp-config`，停用 hooks 與斜線指令，從副本排除 `CLAUDE.md`、`CLAUDE.local.md` 和 `.mcp.json`。Claude 另取得一個 `mcp__capos__cargo_test` 工具，主機仍會逐次詢問。測試程式使用獨立的沙箱，Claude 不會取得 Bash 工具。測試輸出可能傳給 Anthropic。
+Claude Code 的 `--safe-mode` 會停用 MCP。開啟任一選項後，capOS 改用 `--restricted`、空白設定來源及 `--strict-mcp-config`，停用 hooks 與斜線指令，從副本排除 `CLAUDE.md`、`CLAUDE.local.md` 和 `.mcp.json`。Claude 另取得一個 `mcp__capos__cargo_test` 工具，主機仍會逐次詢問。測試程式使用獨立的沙箱，Claude 不會取得 Bash 工具。測試輸出可能傳給 Anthropic。
 
 ## 避免雲端憑證外流
 

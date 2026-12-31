@@ -106,22 +106,35 @@ vendor = "/Users/USER/.config/capos/codex-vendor"
 - Git 的初始提交只包含開啟工作階段時已過濾的副本。`git diff HEAD` 可檢查尚未提交的修改。主機歷史和遠端設定不會帶入。預設只匯出檔案變更，可依下方說明啟用提交歷史。
 - 修改 devShell、`flake.lock` 或 `Cargo.lock` 後，在主機重跑準備指令。輸出路徑改變時需重新檢查計畫並核准。請先處理舊核准下待審閱的變更集。進入目錄不會自動建置或核准新工具。
 
-### 逐次核准需要 socket 的測試
+### 逐次核准需要 PTY 或 socket 的測試
 
-Apple Silicon 原生 profile 可選用 capOS 的 MCP 工具 `cargo_test`。先設定上面的工具包與離線相依套件，在私人 catalog 的 `[codex.review]` 區段加入 `socket_tests = true`，檢查 `capos plan`、重新核准並啟動新的 Codex。這項功能預設關閉。專案的 `capos.toml` 無法自行開啟，Claude 也要[另行設定](claude-code.md#從專案直接執行-claude)。
+Apple Silicon 原生 profile 可用 capOS 的 MCP 工具 `cargo_test` 請求執行測試。先準備上面的工具包和離線相依套件，再於私人 catalog 的 `[codex.review]` 區段啟用需要的選項。兩項都預設關閉，專案的 `capos.toml` 無法自行啟用。[Claude Code](claude-code.md#從專案直接執行-claude) 有獨立設定。
 
-在 Codex 裡可以說「用 capos 的 cargo_test 跑 capos 的 proxy 和 sandbox 測試」。工具接受 `cargo test` 後的參數陣列。以下參數會依序執行上述兩組測試。
+| 私人 profile 設定 | `cargo_test` 請求 | 這次測試能做的事 |
+| --- | --- | --- |
+| `pty_tests = true` | 指定 `"pty": true` | 用 `openpty` 建立並操作自己的虛擬終端，不提供 socket |
+| `socket_tests = true` | 省略 `pty` 或指定 `false` | 使用暫存目錄的 Unix socket 和本機 TCP，不開放 PTY |
+
+檢查 `capos plan`，重新核准並啟動新的工作階段。即使兩項都啟用，每次請求也只選一種權限。`tty = true` 控制助理的互動介面，測試要建立自己的終端仍須另外請求 PTY。
+
+例如，可以請 Codex「用 capos 的 cargo_test 跑 prune 的 PTY 互動測試」。`args` 是接在 `cargo test` 後面的參數。
+
+```json
+{"args":["-p","capos","--test","prune","pty_"],"pty":true}
+```
+
+需要本機 socket 的 `proxy` 和 `sandbox` 測試則使用另一個請求。
 
 ```json
 {"args":["-p","capos","--test","proxy","--test","sandbox","--","--test-threads=1"]}
 ```
 
 - 原本的 shell 權限不變。主機只接受測試目標、套件、測試名稱和少數測試選項，固定執行工具包裡的 `cargo test --offline --locked`。不能指定 shell、替換執行檔或傳入其他 Cargo 設定。
-- 主機先將沙箱中目前的專案另存成唯讀副本，包含通過過濾的未提交修改。macOS 對話框列出專案和命令。只有選 **Allow Once** 才會執行，按 Enter、取消、60 秒未回答或無法開啟對話框都會拒絕。拒絕後 60 秒內不再提示。每次執行前會再檢查專案核准。離線檢查模式 `--check` 會拒絕所有測試請求。
+- 主機先將沙箱中目前的專案另存成唯讀副本，包含通過過濾的未提交修改。macOS 對話框列出專案、命令和本次請求的權限。只有選 **Allow Once** 才會執行，按 Enter、取消、60 秒未回答或無法開啟對話框都會拒絕。拒絕後 60 秒內不再提示。每次執行前會再檢查專案核准。離線檢查模式 `--check` 會拒絕所有測試請求。
 - 測試有個別的暫存 HOME、建置目錄和暫存目錄，使用核准的工具包和相依套件。測試不繼承推論代理環境、登入資料、主機 Git 目錄或 Claude 的鑰匙圈權限。測試檔案和建置產物會丟棄，標準輸出與錯誤合計超過 64 KiB 會停止，輸出可能傳給模型。
-- **只核准你信任的程式碼**。建置腳本、相依套件和測試都會在另一個 Seatbelt 沙箱內執行，可以在該次的暫存目錄使用 Unix socket，並透過 TCP 存取這台 Mac 上其他 localhost 服務，包括本機代理。macOS 的 localhost 規則可能允許監聽所有網路介面。執行結束、工作階段停止或滿 300 秒時，capOS 會終止測試程序群組。刻意離開該群組的子程序仍可能存活並保有權限。
+- **只核准你信任的程式碼**。建置腳本、相依套件和測試都會在另一個 Seatbelt 沙箱內執行，享有本次核准的權限。PTY 模式使用 macOS 配發的 PTY 授權，沒有開放主機上其他終端。socket 模式可以透過 TCP 存取這台 Mac 上其他 localhost 服務，包括本機代理。macOS 的 localhost 規則可能允許監聽所有網路介面。執行結束、工作階段停止或滿 300 秒時，capOS 會終止測試程序群組。刻意離開該群組的子程序仍可能存活並保有權限。
 
-準備好本機工具包後，開發者可用 `nix develop -c just macos-socket-tests` 離線測試。這會用測試程式模擬核准與拒絕，並實際在測試沙箱執行本專案的 `proxy` 和 `sandbox` 測試。
+準備好本機工具包後，開發者可用 `nix develop -c just macos-socket-tests` 離線測試。這會用測試程式模擬核准與拒絕，並實際在測試沙箱執行本專案的 `prune` PTY 測試，以及 `proxy` 和 `sandbox` 的 socket 測試。
 
 ### 沿用 Git 作者身分和偏好
 
@@ -239,7 +252,7 @@ capos prune --expired --confirm   # 在主機終端重新列出本批完整 ID �
 - 專案複製套用各層 `.gitignore`，固定略過 `.git`、`.codex`、`.claude`、`.aws`、`.ssh`、`.env`、`.env.*`、`.netrc`、`.npmrc`、`.kube`、`.docker`、`.gnupg`。檔名比對不分 ASCII 大小寫，不會掃描其他檔案的內容。包含 AGENTS.md 的專案指令仍可影響工具行為。
 - 副本上限為 2 GiB、100,000 個項目，拒絕硬連結檔案。審閱會匯出一般檔案的新增、修改及個別項目的刪除，略過空目錄和被忽略的輸出。拒絕新增或修改符號連結、檔案類型替換，及會隱藏原有可見輸入的忽略規則變更。匯出封存檔上限為 256 MiB、10,000 筆。這些上限不限制執行期間的磁碟、CPU 或記憶體用量。
 - capOS 透過 `sandbox-exec` 套用預設拒絕的 Seatbelt 規則，僅允許寫入工作副本、臨時 HOME、暫存目錄及必要裝置。為避免巢狀 Seatbelt 使工具失敗，Codex 本身會顯示 `danger-full-access`。外層規則仍套用至 CLI 和子程序。可使用系統工具、部分系統檔案和 Codex 管理偏好設定服務。若 CLI 位於 Nix store，也允許讀取及執行 `/nix/store` 的內容。沒有授予登入鑰匙圈權限。
-- CLI 的 TCP 連線只可連到這次執行的本機代理。啟用 `socket_tests` 時，CLI 另可連到該次工作階段提出測試請求的 Unix socket。代理用隨機密碼驗證 CONNECT，在本機終止 TLS，檢查請求並由主機另建上游 TLS 連線。主機和代理必須受信任。不要公開子程序環境中的代理網址。主機重建認證標頭，拒絕重新導向。訂閱模式僅允許 `POST https://chatgpt.com/backend-api/codex/responses`，API 金鑰模式僅允許 `POST https://api.openai.com/v1/responses`。
+- CLI 的 TCP 連線只可連到這次執行的本機代理。啟用 `socket_tests` 或 `pty_tests` 時，CLI 另可連到該次工作階段提出測試請求的 Unix socket。代理用隨機密碼驗證 CONNECT，在本機終止 TLS，檢查請求並由主機另建上游 TLS 連線。主機和代理必須受信任。不要公開子程序環境中的代理網址。主機重建認證標頭，拒絕重新導向。訂閱模式僅允許 `POST https://chatgpt.com/backend-api/codex/responses`，API 金鑰模式僅允許 `POST https://api.openai.com/v1/responses`。
 - 只接受 32 MiB 以內未壓縮的串流推論 JSON，強制 `store=false`，拒絕服務端工具、遠端檔案、已儲存的對話參照及其他 API。模型清單、長對話壓縮及部分輔助功能可能失敗。`store=false` 無法保證供應商不保留任何資料。設定 `--max-requests` 可限制推論嘗試次數，包括工具後續推論、背景請求與重試，無法限制金額。
 - 主機會記錄推論處理結果。CLI 本身的輸出仍可能包含提示或程式碼。高敏感度工作可使用[不授予網路的執行模式](general-purpose-execution.md#離線執行)。
 

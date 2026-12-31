@@ -15,7 +15,7 @@ use capos::handlers::{Error, ExecResult, Executor, Handler, HandlerSet, MountMod
 
 use super::{Options, execute_vm};
 use crate::Streams;
-use crate::native::socket_tests::{Broker, SocketTests};
+use crate::native::test_broker::{Broker, TestConfig};
 use crate::native::{self, Sandbox, parameter};
 
 // Offline checks can also run shell fixtures with system tools.
@@ -36,7 +36,7 @@ struct Native<'a> {
     binary: PathBuf,
     root: tempfile::TempDir,
     check: bool,
-    socket_tests: Option<SocketTests>,
+    test_config: Option<TestConfig>,
     streams: Streams,
     timeout: Duration,
 }
@@ -65,7 +65,7 @@ pub(super) fn run(
     if let Some(entries) = options.project_entries {
         project_copy.max_entries = entries as usize;
     }
-    if options.socket_tests.is_some() {
+    if options.test_config.is_some() {
         project_copy
             .exclude
             .extend(["CLAUDE.md", "CLAUDE.local.md", ".mcp.json"].map(Into::into));
@@ -77,7 +77,7 @@ pub(super) fn run(
         root: native::staging_root()?,
         streams: options.streams,
         check: options.check,
-        socket_tests: options.socket_tests,
+        test_config: options.test_config,
         timeout: Duration::from_secs(options.limits.timeout.unwrap_or(600)),
     };
     let mut grants = vec![("inference".into(), Handler::Destination(route))];
@@ -165,7 +165,7 @@ impl Native<'_> {
         };
         let mut sandbox = Sandbox::new(root, &self.binary, destination.clone(), "")?;
         let broker = self
-            .socket_tests
+            .test_config
             .as_ref()
             .map(|tests| Broker::start(tests, &mut sandbox, root))
             .transpose()?;

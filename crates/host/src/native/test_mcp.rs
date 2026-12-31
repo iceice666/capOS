@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const REQUEST_LIMIT: usize = 4096;
@@ -14,11 +14,13 @@ const RESPONSE_LIMIT: usize = 1024 * 1024;
 const STDIO_LIMIT: u64 = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(400);
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Arguments {
+pub(super) struct Arguments {
     #[serde(default)]
-    args: Vec<String>,
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub pty: bool,
 }
 
 #[derive(Deserialize)]
@@ -27,7 +29,7 @@ struct Reply {
     error: bool,
 }
 
-fn run(socket: &Path, args: &[String]) -> Result<Reply> {
+fn run(socket: &Path, args: &Arguments) -> Result<Reply> {
     let mut request = serde_json::to_vec(args)?;
     request.push(b'\n');
     ensure!(request.len() <= REQUEST_LIMIT, "test request exceeds 4 KiB");
@@ -78,10 +80,13 @@ fn read_reply(mut stream: impl Read, deadline: Instant) -> Result<Reply> {
 fn tool() -> Value {
     json!({
         "name": "cargo_test",
-        "description": "Request human approval for one offline cargo test with local sockets in a temporary project copy. Pass arguments after cargo test as separate strings. Supports -p/--package NAME, --lib, --test NAME, --bin NAME, an optional test name, and -- followed by --nocapture, --exact or --test-threads=1. No shell.",
+        "description": "Request human approval for one offline cargo test in a temporary project copy. Set pty=true for interactive tests that create pseudo-terminals (no sockets). Omit pty for local socket tests. Each mode requires its own enabled profile setting. Pass arguments after cargo test as separate strings. Supports -p/--package NAME, --lib, --test NAME, --bin NAME, an optional test name, and -- followed by --nocapture, --exact or --test-threads=1. No shell.",
         "inputSchema": {
             "type": "object",
-            "properties": {"args": {"type": "array", "items": {"type": "string"}}},
+            "properties": {
+                "args": {"type": "array", "items": {"type": "string"}},
+                "pty": {"type": "boolean", "default": false}
+            },
             "additionalProperties": false
         }
     })
@@ -127,13 +132,23 @@ fn respond(socket: &Path, line: &[u8]) -> Option<Value> {
                 None => Arguments::default(),
                 Some(value) if value.is_object() => {
                     let Ok(args) = Arguments::deserialize(value) else {
-                        return Some(error(id, -32602, "Expected {args?: string[]}"));
+                        return Some(error(
+                            id,
+                            -32602,
+                            "Expected {args?: string[], pty?: boolean}",
+                        ));
                     };
                     args
                 }
-                _ => return Some(error(id, -32602, "Expected {args?: string[]}")),
+                _ => {
+                    return Some(error(
+                        id,
+                        -32602,
+                        "Expected {args?: string[], pty?: boolean}",
+                    ));
+                }
             };
-            let reply = run(socket, &args.args).unwrap_or_else(|err| Reply {
+            let reply = run(socket, &args).unwrap_or_else(|err| Reply {
                 output: format!("capOS test request failed: {err:#}"),
                 error: true,
             });
@@ -199,12 +214,15 @@ mod tests {
         let response = format!("{}\n", json!({"output": output, "error": false}));
         let host = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 3];
-            stream.read_exact(&mut request).unwrap();
-            assert_eq!(&request, b"[]\n");
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap(),
+                json!({"args": [], "pty": false})
+            );
             stream.write_all(response.as_bytes()).unwrap();
         });
-        let reply = run(&socket, &[]).unwrap();
+        let reply = run(&socket, &Arguments::default()).unwrap();
         host.join().unwrap();
         assert!(!reply.error);
         assert_eq!(reply.output, output);
@@ -227,7 +245,13 @@ mod tests {
         assert_eq!(call("ping", json!({}))["result"], json!({}));
         let tools = call("tools/list", json!({}));
         assert_eq!(tools["result"]["tools"], json!([tool()]));
-        for arguments in [json!([]), json!({"args": [false]}), json!({"cmd":"sh"})] {
+        for arguments in [
+            json!([]),
+            json!({"args": [false]}),
+            json!({"cmd":"sh"}),
+            json!({"pty":"true"}),
+            json!({"pty":true, "sockets":true}),
+        ] {
             let reply = call(
                 "tools/call",
                 json!({"name":"cargo_test","arguments":arguments}),
@@ -262,10 +286,13 @@ mod tests {
                 .unwrap();
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
-            assert_eq!(line, "[\"--test\",\"local sockets\"]\n");
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"args":["--test","prune"], "pty":true})
+            );
             writeln!(stream, r#"{{"output":"denied\nby user","error":true}}"#).unwrap();
         });
-        let response = respond(&socket, br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cargo_test","arguments":{"args":["--test","local sockets"]}}}"#).unwrap();
+        let response = respond(&socket, br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cargo_test","arguments":{"args":["--test","prune"],"pty":true}}}"#).unwrap();
         assert_eq!(response["id"], 3);
         assert_eq!(response["result"]["content"][0]["text"], "denied\nby user");
         assert_eq!(response["result"]["isError"], true);

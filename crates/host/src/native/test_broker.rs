@@ -15,17 +15,21 @@ use capos::handlers::review::shown_name;
 use capos::handlers::vm::WorkspaceCopy;
 use serde_json::json;
 
+use super::test_mcp::Arguments;
+use super::test_runner::Mode;
 use super::{Sandbox, parameter, staging_root, test_runner};
 use crate::changeset::Approval;
 use crate::codex::tools::DevTools;
 use crate::profile::Profile;
 
 #[derive(Clone)]
-pub(crate) struct SocketTests {
+pub(crate) struct TestConfig {
     pub agent: &'static str,
     pub config: Option<PathBuf>,
     pub approval: Approval,
     pub tools: DevTools,
+    pub sockets: bool,
+    pub pty: bool,
     pub check: bool,
 }
 
@@ -47,7 +51,7 @@ impl Drop for Broker {
 
 impl Broker {
     pub(crate) fn start(
-        tests: &SocketTests,
+        tests: &TestConfig,
         sandbox: &mut Sandbox<'_>,
         root: &Path,
     ) -> Result<Self> {
@@ -70,17 +74,14 @@ impl Broker {
         let cancelled = stop.clone();
         let tests = tests.clone();
         let worker = thread::Builder::new()
-            .name("socket-tests".into())
+            .name("cargo-tests".into())
             .spawn(move || {
                 let mut retry_after = Instant::now();
                 while !cancelled.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             let result = read_args(&mut stream).and_then(|args| {
-                                ensure!(
-                                    Instant::now() >= retry_after,
-                                    "socket test recently denied"
-                                );
+                                ensure!(Instant::now() >= retry_after, "test recently denied");
                                 tests.request(&work, &args, &cancelled, |message| {
                                     let allowed = confirm(message, &stream, &cancelled);
                                     if !matches!(allowed, Ok(true)) {
@@ -135,7 +136,7 @@ impl Broker {
     }
 }
 
-fn read_args(stream: &mut UnixStream) -> Result<Vec<String>> {
+fn read_args(stream: &mut UnixStream) -> Result<Arguments> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut bytes = [0; 4096];
     let mut end = 0;
@@ -190,7 +191,7 @@ fn validate(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-impl SocketTests {
+impl TestConfig {
     fn recheck(&self) -> Result<()> {
         let profile = Profile::load(self.config.clone(), self.approval.project.clone())?;
         ensure!(
@@ -203,12 +204,27 @@ impl SocketTests {
     fn request(
         &self,
         source: &OwnedFd,
-        args: &[String],
+        request: &Arguments,
         stop: &AtomicBool,
         ask: impl FnOnce(&str) -> Result<bool>,
     ) -> Result<String> {
+        let args = &request.args;
         validate(args)?;
-        ensure!(!self.check, "socket tests disabled during --check");
+        let (mode, permissions) = if request.pty {
+            ensure!(self.pty, "pty_tests not enabled");
+            ensure!(!self.check, "PTY tests disabled during --check");
+            (
+                Mode::Pty,
+                "Allow creation and control of new pseudo-terminals (PTYs). No sockets.",
+            )
+        } else {
+            ensure!(self.sockets, "socket_tests not enabled");
+            ensure!(!self.check, "socket tests disabled during --check");
+            (
+                Mode::Sockets,
+                "Allow private Unix sockets and local TCP. Code can reach other services on this Mac and may listen on all interfaces.",
+            )
+        };
         self.recheck()?;
         let root = staging_root()?;
         let work = root.path().join("work");
@@ -216,7 +232,7 @@ impl SocketTests {
             .stage(source, &work)
             .context("cannot snapshot sandbox project")?;
         let message = format!(
-            "{} ({}) requests one run of project code, including build scripts, for up to 300 seconds.\n\nProject: {}\nCommand: cargo test --offline --locked {}\n\nAllow private Unix sockets and local TCP. Code can reach other services on this Mac and may listen on all interfaces. Detached processes may survive cleanup. The model may receive test output. Only allow trusted code.",
+            "{} ({}) requests one run of project code, including build scripts, for up to 300 seconds.\n\nProject: {}\nCommand: cargo test --offline --locked {}\n\n{permissions} Detached processes may survive cleanup. The model may receive test output. Only allow trusted code.",
             self.agent,
             self.approval.name,
             shown_name(&self.approval.project.to_string_lossy()),
@@ -224,18 +240,18 @@ impl SocketTests {
         );
         ensure!(
             !stop.load(Ordering::Acquire) && ask(&message)?,
-            "socket test not approved"
+            "test not approved"
         );
         self.recheck()?;
         ensure!(!stop.load(Ordering::Acquire), "session ended");
-        test_runner::run(&self.tools, &work, args, stop)
+        test_runner::run(&self.tools, &work, args, mode, stop)
     }
 }
 
 // Only a host dialog can answer. Arguments are data, never AppleScript source.
 // Return, Esc, timeout, disconnect and an unavailable GUI all fail closed.
 const DIALOG: &str = r#"on run argv
-    set reply to display dialog (item 1 of argv) with title "capOS — local socket request" buttons {"Deny", "Allow Once"} default button "Deny" cancel button "Deny" giving up after 60
+    set reply to display dialog (item 1 of argv) with title "capOS — Cargo test request" buttons {"Deny", "Allow Once"} default button "Deny" cancel button "Deny" giving up after 60
     if (gave up of reply) or (button returned of reply is not "Allow Once") then return "denied"
     return "approved-once"
 end run"#;
@@ -331,35 +347,43 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires CAPOS_CODEX_TOOLS and macOS Seatbelt"]
-    fn approval_is_for_one_snapshot_and_rechecked_after_the_dialog() -> Result<()> {
-        let root = staging_root()?;
-        let private = root.path().join("private");
-        let project = root.path().join("project");
-        let work = root.path().join("copy");
-        for path in [&private, &project, &work] {
+    fn approved_tests(root: &Path, vendor: Option<PathBuf>) -> Result<TestConfig> {
+        let private = root.join("private");
+        let project = root.join("project");
+        for path in [&private, &project] {
             fs::DirBuilder::new().mode(0o700).create(path)?;
         }
         let bundle = fs::canonicalize(std::env::var("CAPOS_CODEX_TOOLS")?)?;
+        let sources = vendor.map_or_else(String::new, |path| format!("vendor={path:?}"));
         fs::write(project.join("capos.toml"), "codex=['review']")?;
         fs::write(
             private.join("catalog.toml"),
             format!(
-                "[codex.review]\ncommand='codex'\nbinary='/bin/sh'\nsubscription=false\nreview=false\ntty=false\nsocket_tests=true\n[codex.review.tools]\nbundle={bundle:?}"
+                "[codex.review]\ncommand='codex'\nbinary='/bin/sh'\nsubscription=false\nreview=false\ntty=false\nsocket_tests=true\npty_tests=true\n[codex.review.tools]\nbundle={bundle:?}\n{sources}"
             ),
         )?;
         let config = Some(private);
-        let profile = Profile::load(config.clone(), project.clone())?;
+        let profile = Profile::load(config.clone(), project)?;
         let _ = profile.approve(profile.fingerprint())?;
         let (preset, approval) = profile.codex("review", None)?;
-        let tests = SocketTests {
+        Ok(TestConfig {
             agent: "Codex",
             approval,
-            config: config.clone(),
+            config,
             tools: preset.tools.unwrap(),
+            sockets: preset.socket_tests,
+            pty: preset.pty_tests,
             check: false,
-        };
+        })
+    }
+
+    #[test]
+    #[ignore = "requires CAPOS_CODEX_TOOLS and macOS Seatbelt"]
+    fn approval_is_for_one_snapshot_and_rechecked_after_the_dialog() -> Result<()> {
+        let root = staging_root()?;
+        let tests = approved_tests(root.path(), None)?;
+        let work = root.path().join("copy");
+        fs::create_dir(&work)?;
         let source = fs::File::open(&work)?.into();
         fs::write(
             work.join("Cargo.toml"),
@@ -371,26 +395,39 @@ mod tests {
         )?;
         fs::write(work.join("lib.rs"), "#[test] fn snapshot() {}")?;
         let stop = AtomicBool::new(false);
-        let result = tests.request(&source, &args("--lib"), &stop, |message| {
+        let sockets = Arguments {
+            args: args("--lib"),
+            pty: false,
+        };
+        let pty = Arguments {
+            args: args("--lib"),
+            pty: true,
+        };
+        let result = tests.request(&source, &sockets, &stop, |message| {
+            assert!(message.contains("local TCP") && !message.contains("PTY"));
             assert!(message.contains("cargo test --offline --locked --lib"));
             fs::write(work.join("lib.rs"), "compile_error!(\"late edit\");")?;
             Ok(true)
         })?;
         assert!(result.contains("1 passed"));
         let denial = tests
-            .request(&source, &[], &stop, |_| Ok(false))
+            .request(&source, &pty, &stop, |message| {
+                assert!(message.contains("PTY") && !message.contains("local TCP"));
+                Ok(false)
+            })
             .unwrap_err();
         assert!(denial.to_string().contains("not approved"));
         let revoked = tests
-            .request(&source, &[], &stop, |_| {
-                let _ = crate::profile::revoke(config, project)?;
+            .request(&source, &pty, &stop, |_| {
+                let _ =
+                    crate::profile::revoke(tests.config.clone(), tests.approval.project.clone())?;
                 Ok(true)
             })
             .unwrap_err();
         assert!(revoked.to_string().contains("not approved"));
         assert!(
             tests
-                .request(&source, &[], &stop, |_| panic!("stale profile"))
+                .request(&source, &pty, &stop, |_| panic!("stale profile"))
                 .is_err()
         );
         Ok(())
@@ -399,22 +436,42 @@ mod tests {
     #[test]
     #[ignore = "requires a local Nix tools bundle and vendored project dependencies"]
     fn project_socket_tests() -> Result<()> {
-        let root = staging_root()?;
-        let work = root.path().join("work");
-        let project = fs::File::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
-        WorkspaceCopy::codex().stage(&project.into(), &work)?;
-        let tools = DevTools {
-            bundle: fs::canonicalize(std::env::var("CAPOS_CODEX_TOOLS")?)?,
-            vendor: Some(fs::canonicalize(std::env::var("CAPOS_CODEX_VENDOR")?)?),
-        };
-        let output = test_runner::run(
-            &tools,
-            &work,
-            &args("-p capos --test sandbox --test proxy -- --test-threads=1"),
-            &AtomicBool::new(false),
+        let output = project_tests(
+            false,
+            "-p capos --test sandbox --test proxy -- --test-threads=1",
         )?;
-        println!("{output}");
         assert_eq!(output.matches("test result: ok").count(), 2);
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a local Nix tools bundle and vendored project dependencies"]
+    fn project_pty_tests() -> Result<()> {
+        let output = project_tests(true, "-p capos --test prune pty_")?;
+        assert!(output.contains("test result: ok. 3 passed"), "{output}");
+        Ok(())
+    }
+
+    fn project_tests(pty: bool, selectors: &str) -> Result<String> {
+        let root = staging_root()?;
+        let vendor = fs::canonicalize(std::env::var("CAPOS_CODEX_VENDOR")?)?;
+        let tests = approved_tests(root.path(), Some(vendor))?;
+        let project = fs::File::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
+        let request = Arguments {
+            args: args(selectors),
+            pty,
+        };
+        let output = tests.request(
+            &project.into(),
+            &request,
+            &AtomicBool::new(false),
+            |message| {
+                assert_eq!(message.contains("PTY"), pty);
+                assert_eq!(message.contains("local TCP"), !pty);
+                Ok(true)
+            },
+        )?;
+        println!("{output}");
+        Ok(output)
     }
 }

@@ -38,7 +38,7 @@ pub struct Options {
     activation: Option<String>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[arg(skip)]
-    socket_tests: Option<crate::native::socket_tests::SocketTests>,
+    test_config: Option<crate::native::test_broker::TestConfig>,
     /// Linux guest binary (or CAPOS_CLAUDE_BIN). With --native, trusted host CLI (default PATH).
     #[arg(long)]
     binary: Option<PathBuf>,
@@ -92,12 +92,14 @@ impl Options {
             let root = self.project.unwrap_or_else(|| ".".into());
             let (preset, approval) = profile::Profile::load(config.clone(), root)?
                 .claude(name, self.activation.as_deref())?;
-            if preset.socket_tests {
-                self.socket_tests = Some(crate::native::socket_tests::SocketTests {
+            if preset.socket_tests || preset.pty_tests {
+                self.test_config = Some(crate::native::test_broker::TestConfig {
                     agent: "Claude",
                     config,
                     approval: approval.clone(),
-                    tools: preset.tools.context("missing socket test tools")?,
+                    tools: preset.tools.context("missing test tools")?,
+                    sockets: preset.socket_tests,
+                    pty: preset.pty_tests,
                     check: self.check,
                 });
             }

@@ -16,7 +16,7 @@ use capos::handlers::vm::Interrupts;
 
 use super::Streams;
 
-pub(crate) mod socket_tests;
+pub(crate) mod test_broker;
 pub(crate) mod test_mcp;
 mod test_runner;
 mod tty;

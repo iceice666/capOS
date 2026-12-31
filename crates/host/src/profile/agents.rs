@@ -19,6 +19,8 @@ pub(crate) struct CodexProfile {
     pub tools: Option<DevTools>,
     #[serde(default)]
     pub socket_tests: bool,
+    #[serde(default)]
+    pub pty_tests: bool,
     pub review: bool,
     pub tty: bool,
     pub model: Option<String>,
@@ -41,6 +43,8 @@ pub(crate) struct ClaudeProfile {
     pub tools: Option<DevTools>,
     #[serde(default)]
     pub socket_tests: bool,
+    #[serde(default)]
+    pub pty_tests: bool,
     #[serde(default = "default_timeout")]
     pub timeout: u64,
 }
@@ -131,10 +135,12 @@ impl Preset for CodexProfile {
         if let Some(helper) = crate::codex::code_mode_host(&self.binary) {
             trusted(hash, root, &helper, false)?;
         }
-        ensure!(
-            !self.socket_tests || self.tools.is_some(),
-            "socket_tests requires a Codex tools bundle"
-        );
+        if self.socket_tests || self.pty_tests {
+            ensure!(
+                self.tools.is_some(),
+                "socket_tests or pty_tests requires a Codex tools bundle"
+            );
+        }
         if let Some(tools) = &mut self.tools {
             resolve_tools(tools, hash, root)?;
         }
@@ -150,18 +156,28 @@ fn resolve_tools(tools: &mut DevTools, hash: &mut Sha256, root: &Path) -> Result
     tools.validate()
 }
 
-fn plan_socket_tests() {
-    println!(
-        "  socket_tests=true | MCP cargo_test | confirm each run | separate sandbox, 300 s | temporary Unix sockets and localhost TCP including host services | wildcard listeners possible | detached processes may persist | test output visible to inference"
-    );
+fn plan_tests(sockets: bool, pty: bool) {
+    if sockets {
+        println!(
+            "  socket_tests=true | temporary Unix sockets and localhost TCP including host services | wildcard listeners possible"
+        );
+    }
+    if pty {
+        println!("  pty_tests=true | newly allocated PTYs in the test sandbox only");
+    }
+    if sockets || pty {
+        println!(
+            "  MCP cargo_test | confirm each run | separate sandbox, 300 s | detached processes may persist | test output visible to inference"
+        );
+    }
 }
 
 impl Preset for ClaudeProfile {
     fn resolve(&mut self, hash: &mut Sha256, root: &Path) -> Result<&str> {
         self.binary = executable(hash, root, &self.binary, self.timeout, self.max_requests)?;
         ensure!(
-            self.socket_tests == self.tools.is_some(),
-            "Claude socket_tests and a tools bundle must be enabled together"
+            (self.socket_tests || self.pty_tests) == self.tools.is_some(),
+            "Claude tools require socket_tests or pty_tests and vice versa"
         );
         if let Some(tools) = &mut self.tools {
             resolve_tools(tools, hash, root)?;
@@ -177,7 +193,7 @@ impl ClaudeProfile {
             self.command, self.binary
         );
         if let Some(tools) = &self.tools {
-            plan_socket_tests();
+            plan_tests(self.socket_tests, self.pty_tests);
             println!(
                 "  Claude --restricted, strict MCP | test runner only: tools {:?}, Cargo sources {:?}",
                 tools.bundle, tools.vendor
@@ -203,9 +219,7 @@ impl CodexProfile {
             self.command, self.binary
         );
         if let Some(tools) = &self.tools {
-            if self.socket_tests {
-                plan_socket_tests();
-            }
+            plan_tests(self.socket_tests, self.pty_tests);
             if self.export_commits {
                 println!(
                     "  export_commits=true | read host branch and HEAD | save commit authors, messages and intermediate versions | apply updates branch and index after review"
