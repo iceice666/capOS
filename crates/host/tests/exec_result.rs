@@ -256,3 +256,49 @@ fn sample_caller_wrapper_runs_capos_and_validates_the_result() {
     assert_eq!(outcome.exit_code, None);
     assert_eq!(outcome.error_code, Some(ErrorCode::Denied));
 }
+
+#[test]
+fn hard_quotas_that_cannot_be_enforced_are_denied_before_vm_setup() {
+    let temp = tempfile::tempdir().unwrap();
+    let result = temp.path().join("meter.json");
+    for name in ["host-rss", "processes", "control-total", "disk", "network"] {
+        let output = capos()
+            .args(["exec", "--resources", "--require-quota", name, "--result"])
+            .arg(&result)
+            .args(["--", "true"])
+            .env_remove("CAPOS_ROOTFS")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let outcome = parse_result(&result);
+        assert_eq!(outcome.version, 2);
+        assert_eq!(outcome.outcome, Outcome::Denied);
+        let r = outcome.resources.unwrap();
+        assert_eq!(r.helper_elapsed_ms, None);
+        assert_eq!(r.helper_sampled_peak_rss_bytes, None);
+        assert_eq!(r.control_sampled_peak_bytes, None);
+    }
+}
+
+#[test]
+fn invalid_vm_configurations_fail_before_launch() {
+    for (flag, min, max) in [
+        ("--cpus", 1, 2),
+        ("--ram-mib", 128, 4096),
+        ("--timeout", 1, 600),
+        ("--control-mib", 1, 512),
+    ] {
+        for invalid in [min - 1, max + 1] {
+            let output = capos()
+                .args(["exec", flag, &invalid.to_string(), "--", "true"])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            assert!(
+                stderr(&output).contains("invalid value"),
+                "{}",
+                stderr(&output)
+            );
+        }
+    }
+}

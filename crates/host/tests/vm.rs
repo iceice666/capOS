@@ -2127,3 +2127,77 @@ test -z "$(timeout 2 socat -u VSOCK-CONNECT:2:1029 STDOUT 2>/dev/null || :)"
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid Claude login"));
 }
+
+#[test]
+fn metered_execution_distinguishes_control_limit_timeout_and_success() {
+    let Some(_) = executor() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("result");
+    let config = tmp.path().join("config");
+    let project = tmp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&config)
+        .unwrap();
+    for (command, timeout, expected) in [
+        ("head -c 950000 /dev/zero", "10", None),
+        (
+            "touch ws/unwanted; head -c 600000 /dev/zero; head -c 600000 /dev/zero >&2; sleep 20",
+            "10",
+            Some(ErrorCode::ControlLimit),
+        ),
+        ("touch ws/unwanted; sleep 20", "1", Some(ErrorCode::Timeout)),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_capos"))
+            .arg("--config-dir")
+            .arg(&config)
+            .args(["exec", "--resources", "--result"])
+            .arg(&path)
+            .args([
+                "--require-quota",
+                "guest-ram",
+                "--cpus",
+                "1",
+                "--ram-mib",
+                "512",
+                "--control-mib",
+                "1",
+                "--timeout",
+                timeout,
+                "--defer",
+                "--review",
+                &format!("ws={}", project.display()),
+                "--",
+                "sh",
+                "-ec",
+                command,
+            ])
+            .output()
+            .unwrap();
+        let outcome = ExecOutcome::parse(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            outcome.error_code,
+            expected,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(if expected.is_none() { 0 } else { 2 })
+        );
+        let r = outcome.resources.unwrap();
+        assert_eq!((r.vcpus, r.guest_ram_mib, r.control_limit_mib), (1, 512, 1));
+        assert!(r.helper_elapsed_ms.unwrap() <= outcome.duration_ms);
+        assert_eq!(
+            r.control_exceeded,
+            expected == Some(ErrorCode::ControlLimit)
+        );
+        assert_eq!(
+            r.control_sampled_peak_bytes.unwrap() > 1024 * 1024,
+            r.control_exceeded
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("exit unconfirmed"));
+        assert_eq!(std::fs::read_dir(&config).unwrap().count(), 0);
+        assert!(!project.join("unwanted").exists());
+    }
+}

@@ -38,8 +38,10 @@
 
 從[現有 VM 限制](../docs/general-purpose-execution.md#暫存工作區和資源限制)建立各後端的支援表。區分配置上限、取樣觀測與強制配額。先回報單次執行的時間、CPU 配置、記憶體及控制目錄用量，再評估程序數、磁碟與網路流量。M6 若重用環境，另計閒置與累計用量。
 
-- [ ] 每項數字附單位、計量範圍與缺測表示。取樣峰值不得標為硬上限；未支援的必要配額在啟動前拒絕。
-- [ ] 逐項測試接近及超過限制，檢查 M5 能指出觸發原因，且中止後不留下程序或不完整的匯出。
+- [x] 每項數字附單位、計量範圍與缺測表示。取樣峰值不得標為硬上限；未支援的必要配額在啟動前拒絕。
+- [x] 逐項測試接近及超過限制，檢查 M5 能指出觸發原因，且中止後不留下程序或不完整的匯出。
+
+2027-01-01 Apple Silicon macOS arm64：[首版資源報告與支援表](../docs/general-purpose-execution.md#單次資源報告)已實作。`just check`、`cargo test -p capos --test exec_result`（10 通過，含超範圍配置及必要配額）和 `target/with-vm env CAPOS_REQUIRE_VM=1 cargo test -p capos --test vm metered_execution`（1 通過、0 跳過）驗證近上限、超限、逾時及無殘留匯出。Linux KVM 未實測。
 
 ## M5 開發驗證紀錄
 

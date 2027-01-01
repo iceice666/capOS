@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use wasmtime::Engine;
 use wasmtime::component::Component;
 
-use capos::exec_result::ExecOutcome;
+use capos::exec_result::{ExecOutcome, Resources};
 use capos::handlers::credential::{Credential, Credentialed, Secret};
 use capos::handlers::exec::FakeExecutor;
 use capos::handlers::fs::{DirWorkspace, ReadOnly, Unreviewed};
@@ -17,6 +17,7 @@ use capos::handlers::net::{HttpDestination, Scope};
 use capos::handlers::{Captured, ExecResult, Handler, HandlerSet, Outcome};
 use capos::manifest::Manifest;
 use capos::runtime;
+use std::sync::Mutex;
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod changeset;
@@ -204,6 +205,8 @@ enum Command {
         /// exec only; PATH must be outside every granted workspace.
         #[arg(long, value_name = "PATH")]
         result: Option<PathBuf>,
+        #[command(flatten)]
+        metering: Metering,
         /// Command and arguments inside the guest.
         #[arg(last = true, required_unless_present = "app", value_name = "COMMAND")]
         argv: Vec<String>,
@@ -258,6 +261,18 @@ struct Streams {
     #[arg(short = 't', long, conflicts_with_all = ["pipe", "review"])]
     tty: bool,
 }
+
+#[derive(clap::Args)]
+struct Metering {
+    /// Opt into --result version 2 with per-VM configuration and samples.
+    #[arg(long, requires = "result")]
+    resources: bool,
+    /// Require a supported limit: vcpus, guest-ram, timeout or control-file.
+    #[arg(long, requires = "resources", value_name = "NAME")]
+    require_quota: Vec<String>,
+}
+
+type Meter = Arc<Mutex<Resources>>;
 
 #[derive(clap::Args)]
 struct Limits {
@@ -454,12 +469,14 @@ fn real_main() -> Result<ExitCode> {
             review,
             defer,
             result,
+            metering,
             argv,
         } => {
             if let Some(result) = result {
                 return exec_with_result(
                     cli.config_dir.clone(),
                     result,
+                    metering,
                     app,
                     profile,
                     workspaces,
@@ -746,6 +763,7 @@ enum LaunchFailure {
 
 struct ResultChannel {
     file: std::fs::File,
+    meter: Option<Meter>,
 }
 
 impl ResultChannel {
@@ -795,12 +813,19 @@ impl ResultChannel {
         let file = options
             .open(&resolved)
             .with_context(|| format!("cannot open result file {}", resolved.display()))?;
-        Ok(Self { file })
+        Ok(Self { file, meter: None })
     }
 
     fn write(&mut self, outcome: &ExecOutcome) -> Result<()> {
         use std::io::Write;
-        self.file.write_all(outcome.to_json().as_bytes())?;
+        let json = match &self.meter {
+            Some(meter) => outcome
+                .clone()
+                .metered(meter.lock().unwrap().clone())
+                .to_json(),
+            None => outcome.to_json(),
+        };
+        self.file.write_all(json.as_bytes())?;
         self.file.flush()?;
         Ok(())
     }
@@ -831,6 +856,7 @@ fn elapsed_ms(start: std::time::Instant) -> u64 {
 fn exec_with_result(
     config_dir: Option<PathBuf>,
     result_path: PathBuf,
+    metering: Metering,
     app: Option<String>,
     profile: Option<String>,
     workspaces: Vec<String>,
@@ -845,7 +871,29 @@ fn exec_with_result(
     let started = Instant::now();
     let workspace_paths = granted_paths(&workspaces, &scratch, review.as_deref());
     let mut channel = ResultChannel::open(&result_path, &workspace_paths)?;
+    if metering.resources {
+        channel.meter = Some(Arc::new(Mutex::new(Resources {
+            vcpus: limits.cpus.unwrap_or(2),
+            guest_ram_mib: limits.ram_mib.unwrap_or(4096),
+            timeout_seconds: limits.timeout.unwrap_or(600),
+            control_limit_mib: limits.control_mib,
+            helper_elapsed_ms: None,
+            helper_sampled_peak_rss_bytes: None,
+            control_sampled_peak_bytes: None,
+            control_exceeded: false,
+        })));
+    }
+    for name in metering.require_quota {
+        if !matches!(
+            name.as_str(),
+            "vcpus" | "guest-ram" | "timeout" | "control-file"
+        ) {
+            channel.write(&ExecOutcome::denied(elapsed_ms(started)))?;
+            bail!("unsupported required quota: {name:?}");
+        }
+    }
     let prepared = match prepare_result_exec(
+        channel.meter.clone(),
         config_dir,
         app,
         profile,
@@ -923,6 +971,7 @@ fn exec_with_result(
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_result_exec(
+    meter: Option<Meter>,
     config_dir: Option<PathBuf>,
     app: Option<String>,
     profile: Option<String>,
@@ -1010,6 +1059,13 @@ fn prepare_result_exec(
             )));
         }
     }
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    let executor = Arc::new(
+        vm_executor_with_rootfs(Some(limits), streams, None)
+            .map_err(LaunchFailure::Environment)?
+            .with_meter(meter),
+    );
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     let executor = vm_executor(Some(limits), streams).map_err(LaunchFailure::Environment)?;
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     let prepared = PreparedExec {

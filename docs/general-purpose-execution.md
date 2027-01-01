@@ -73,7 +73,7 @@ cat /tmp/capos-result.json
 
 | 欄位 | 內容 |
 | --- | --- |
-| `version` | 固定為 `1`。其他版本不相容，呼叫端必須視為失敗。 |
+| `version` | 預設為 `1`，明確指定 `--resources` 才用 `2`（見下節）。其他版本不相容，呼叫端必須視為失敗。 |
 | `outcome` | `completed` 表示命令已結束且退出碼已知；`denied` 表示主機拒絕啟動；`timed_out` 表示 `--timeout` 到期；`environment_error` 表示執行環境或 helper 故障，未取得命令結果。 |
 | `exit_code` | 命令的退出碼（0–255）。命令未結束或未取得退出碼時為 `null`，不以 0 佔位。命令自行呼叫 `exit 124` 時是 `completed`、`exit_code: 124`；真正逾時則是 `timed_out`、`exit_code: null`。 |
 | `error_code` | 成功完成時為 `null`；其他情況為穩定的字串 `denied`、`timeout`、`environment_failed` 或 `export_incomplete`。`export_incomplete` 配搭 `completed` 與 `exit_code: 0`，代表命令成功但匯出未完整保留，CLI 仍回傳 3。 |
@@ -111,6 +111,25 @@ target/capos exec --scratch ws=./sample --cpus 1 --ram-mib 512 --timeout 30 \
 逾時從 helper 啟動後計算，包含開機、命令執行和打包，不含主機準備輸入或人工審閱。每次開機都重新建立 `HOME=/tmp/home`、`TMPDIR=/tmp/tmp` 和 `CARGO_TARGET_DIR=/tmp/target`，共用上限為 VM 記憶體一半的 tmpfs。
 
 `exec` 和 `npm-build` 的 `--control-mib` 限制每次開機時 helper 建立的單檔大小。Host 約每 20 ms 和 helper 結束後檢查控制目錄與 helper 日誌的合計邏輯大小，超限就停止且不匯出。合計檢查有時間差，無法計入已刪除但仍開啟的檔案。工作區副本、跨階段 npm 快取、呼叫方的輸出檔和既有 Wasm 委派不在此限制內。
+
+### 單次資源報告
+
+```sh
+target/capos exec --result /tmp/build.json --resources --cpus 1 --ram-mib 512 \
+  --require-quota guest-ram --timeout 30 -- sh -c 'echo ok'
+```
+
+`--resources` 選用結果格式 2；保留格式 1 欄位，新增 `resources`。Rust 的 `ExecOutcome::parse` 支援兩版；只接受第 1 版的 `probes/exec-result.py` 不要加此旗標。以下數字只涵蓋這次請求，尚未取得的樣本為 `null`。即使啟動遭拒仍列出**請求配置**，不表示已建立 VM。
+
+| resources 欄位 | Linux KVM / Apple Silicon microVM | 其他後端（Wasm、原生程序） |
+| --- | --- | --- |
+| `vcpus`、`guest_ram_mib` | VM 配置的虛擬 CPU 個數與 RAM MiB，不是 CPU 時間或 host RSS 限額 | 不支援此介面 |
+| `timeout_seconds`、`helper_elapsed_ms` | 主機截止秒數、從 helper 啟動到偵測退出或決定停止的毫秒數；外層 `duration_ms` 另含準備及收尾 | 同上 |
+| `helper_sampled_peak_rss_bytes` | helper 常駐記憶體取樣峰值（bytes，約 20 ms 一次），不是 guest 用量或硬上限 | 同上 |
+| `control_limit_mib`、`control_sampled_peak_bytes` | helper 單檔上限 MiB（受繼承的更低上限約束），以及上述控制目錄與日誌合計邏輯大小的取樣峰值（bytes） | 同上 |
+| `control_exceeded` | 主機偵測到合計超限或 helper 收到 SIGXFSZ；停止且不匯出，`environment_error` 搭配 `control_limit`，CLI 退出 2 | 同上 |
+
+`--require-quota` 可重複指定 `vcpus`、`guest-ram`、`timeout`、`control-file`。要求合計硬限額 `control-total`、主機記憶體、程序數、磁碟或網路等未支援項目，啟動前即 `denied`。逾時仍是 `timed_out` / `timeout`，不能由 guest 退出碼推斷 OOM 或其他限制。取樣可能漏掉短暫峰值。
 
 ### 離線 Cargo 建置
 

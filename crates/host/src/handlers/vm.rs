@@ -15,6 +15,7 @@
 //! The VM runs in a helper process (see [`crate::vm_helper`]) because libkrun
 //! takes over the process that starts it.
 
+use crate::exec_result::Resources;
 use std::fs::File;
 use std::io::{self, Read};
 #[cfg(target_os = "linux")]
@@ -25,7 +26,7 @@ use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cap_std::ambient_authority;
@@ -108,6 +109,7 @@ pub struct VmExecutor {
     console: Console,
     control_mib: Option<u32>,
     boot_input: Option<Vec<u8>>,
+    meter: Option<Arc<Mutex<Resources>>>,
 }
 
 impl VmExecutor {
@@ -118,7 +120,14 @@ impl VmExecutor {
             console: Console::Capture,
             control_mib: None,
             boot_input: None,
+            meter: None,
         }
+    }
+
+    /// The CLI allocates a fresh meter for each single-shot execution.
+    pub fn with_meter(mut self, meter: Option<Arc<Mutex<Resources>>>) -> Self {
+        self.meter = meter;
+        self
     }
 
     /// Limit host control files, independent of workspace staging.
@@ -326,23 +335,35 @@ impl Executor for VmExecutor {
         if let Some(mib) = self.control_mib {
             command.arg("--control-mib").arg(mib.to_string());
         }
-        let check_usage = || -> Outcome<()> {
+        let control_error = |mib| {
+            if let Some(meter) = &self.meter {
+                meter.lock().unwrap().control_exceeded = true;
+            }
+            Error::Failed(format!("microVM: exceeded {mib} MiB control limit"))
+        };
+        let check_usage = |pid: Option<u32>| -> Outcome<()> {
             if let Some(mib) = self.control_mib {
                 let used =
                     control_usage(&results, &log_path).map_err(|e| failed("control usage", &e))?;
+                if let Some(meter) = &self.meter {
+                    let mut r = meter.lock().unwrap();
+                    r.control_sampled_peak_bytes = r.control_sampled_peak_bytes.max(Some(used));
+                    r.helper_sampled_peak_rss_bytes = r
+                        .helper_sampled_peak_rss_bytes
+                        .max(pid.and_then(helper_rss));
+                }
                 if used > u64::from(mib) * 1024 * 1024 {
-                    return Err(Error::Failed(format!(
-                        "microVM: exceeded {mib} MiB control limit"
-                    )));
+                    return Err(control_error(mib));
                 }
             }
             Ok(())
         };
-        check_usage()?;
+        check_usage(None)?;
         let mut child = command
             .spawn()
             .map_err(|e| failed("cannot start the helper", &e))?;
-        let deadline = Instant::now() + self.config.timeout;
+        let started = Instant::now();
+        let deadline = started + self.config.timeout;
         let mut next_check = Instant::now();
         let mut wait = || -> Outcome<_> {
             loop {
@@ -354,7 +375,7 @@ impl Executor for VmExecutor {
                     return Ok(None);
                 }
                 if now >= next_check {
-                    check_usage()?;
+                    check_usage(Some(child.id()))?;
                     next_check = now + Duration::from_millis(20);
                 }
                 if let Some(input) = &mut input {
@@ -369,7 +390,11 @@ impl Executor for VmExecutor {
                 }
             }
         };
-        let status = match wait() {
+        let waited = wait();
+        if let Some(meter) = &self.meter {
+            meter.lock().unwrap().helper_elapsed_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        let status = match waited {
             Ok(Some(status)) => status,
             failure => {
                 let kill = child.kill();
@@ -382,7 +407,12 @@ impl Executor for VmExecutor {
                 ));
             }
         };
-        check_usage()?;
+        check_usage(None)?;
+        if let Some(mib) = self.control_mib
+            && status.signal() == Some(libc::SIGXFSZ)
+        {
+            return Err(control_error(mib));
+        }
         drop(proxy);
         if let Some(pipes) = pipes {
             let exit_code = pipes.exit_code().ok_or_else(|| {
@@ -530,6 +560,39 @@ fn stop_helper(
     finish(format!(
         "{reason}; helper {pid} exit unconfirmed, {cleanup}. If the host exits first, remove {retained:?} only after the helper exits"
     ))
+}
+
+// Best effort: a short-lived helper can exit before the first sample.
+#[cfg(target_os = "linux")]
+fn helper_rss(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let rss = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    rss.trim()
+        .strip_suffix(" kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
+#[cfg(target_os = "macos")]
+fn helper_rss(pid: u32) -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+    let size = size_of::<libc::proc_taskinfo>() as i32;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into aligned storage.
+    // Read the task info only after the entire structure was returned.
+    unsafe {
+        let n = libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        );
+        (n == size).then(|| info.assume_init().pti_resident_size)
+    }
 }
 
 // The only directory in the protocol is changes/. Bound traversal even
