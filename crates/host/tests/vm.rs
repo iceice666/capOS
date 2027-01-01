@@ -1638,7 +1638,7 @@ mod tty {
     use std::ptr::null_mut;
     use std::time::Instant;
 
-    struct Session {
+    pub(super) struct Session {
         master: File,
         slave: File,
         saved: libc::termios,
@@ -1671,7 +1671,7 @@ mod tty {
             Self::spawn(command)
         }
 
-        fn spawn(mut command: Command) -> Self {
+        pub(super) fn spawn(mut command: Command) -> Self {
             let (mut master, mut slave) = (-1, -1);
             let mut size = libc::winsize {
                 ws_row: 31,
@@ -1702,7 +1702,21 @@ mod tty {
             }
         }
 
-        fn expect(&mut self, expected: &str) {
+        pub(super) fn resize(&self, rows: u16, cols: u16) {
+            let size = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: TIOCSWINSZ reads the supplied winsize from a live pointer.
+            assert_eq!(
+                unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+                0
+            );
+        }
+
+        pub(super) fn expect(&mut self, expected: &str) {
             let mut output = Vec::new();
             let until = Instant::now() + Duration::from_secs(12);
             while !String::from_utf8_lossy(&output).contains(expected) {
@@ -1727,7 +1741,7 @@ mod tty {
             }
         }
 
-        fn finish(mut self, code: i32) {
+        pub(super) fn finish(mut self, code: i32) {
             // Leave the PTY output unread. Restoration must not wait for a drain.
             let until = Instant::now() + Duration::from_secs(8);
             while self.child.try_wait().unwrap().is_none() {
@@ -1883,17 +1897,7 @@ mod tty {
             "20",
         );
         s.expect("ready");
-        let size = libc::winsize {
-            ws_row: 25,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: TIOCSWINSZ reads the supplied winsize from a live pointer.
-        assert_eq!(
-            unsafe { libc::ioctl(s.master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
-            0
-        );
+        s.resize(25, 80);
         s.master.write_all(b"hello\r").unwrap();
         s.expect("resized");
         s.master.write_all(&[3]).unwrap();

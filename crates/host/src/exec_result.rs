@@ -1,4 +1,4 @@
-//! Versioned, machine-readable result for one non-interactive `capos exec`.
+//! Versioned, machine-readable result for one execution.
 //!
 //! The host writes this document to a channel the caller chose, never mixed
 //! with the command's output. Callers must check the version and the
@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 /// Default schema. Resource reporting is an explicit opt-in.
 pub const VERSION: u32 = 1;
 pub const METERED_VERSION: u32 = 2;
+/// Streaming `env run` only. Cancellation isn't part of `exec --result`.
+pub const CONTROLLED_VERSION: u32 = 3;
 
 /// One microVM request. Configuration is not a measurement; missing samples
 /// (including when launch is refused) are never substituted with zeroes.
@@ -42,6 +44,8 @@ pub enum Outcome {
     /// The runtime, helper or control channel failed to produce a command
     /// result.
     EnvironmentError,
+    /// The owner cancelled the running command and the VM was reaped.
+    Cancelled,
 }
 
 /// A stable code for the reason the request ended as it did.
@@ -54,13 +58,15 @@ pub enum ErrorCode {
     Timeout,
     /// The VM runtime, helper or control channel failed.
     EnvironmentFailed,
+    /// Explicit cancellation on the owning connection (version 3).
+    Cancelled,
     /// Host control storage limit stopped the VM (version 2).
     ControlLimit,
     /// The command exited 0, but not every change could be kept.
     ExportIncomplete,
 }
 
-/// The document written by `capos exec --result`.
+/// One terminal result, independent of guest output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecOutcome {
@@ -138,6 +144,17 @@ impl ExecOutcome {
         }
     }
 
+    pub fn cancelled(duration_ms: u64) -> Self {
+        Self {
+            version: CONTROLLED_VERSION,
+            resources: None,
+            outcome: Outcome::Cancelled,
+            exit_code: None,
+            error_code: Some(ErrorCode::Cancelled),
+            duration_ms,
+        }
+    }
+
     pub fn metered(mut self, resources: Resources) -> Self {
         self.version = METERED_VERSION;
         if resources.control_exceeded {
@@ -167,7 +184,7 @@ impl ExecOutcome {
     /// Rejects version mismatches and fields that contradict each other.
     pub fn validate(&self) -> Result<(), String> {
         match (&self.resources, self.version) {
-            (None, VERSION) => (),
+            (None, VERSION | CONTROLLED_VERSION) => (),
             (Some(r), METERED_VERSION)
                 if (1..=2).contains(&r.vcpus)
                     && (128..=4096).contains(&r.guest_ram_mib)
@@ -193,7 +210,8 @@ impl ExecOutcome {
                 }
                 match self.error_code {
                     None => {}
-                    Some(ErrorCode::ExportIncomplete) if code == 0 => {}
+                    Some(ErrorCode::ExportIncomplete)
+                        if code == 0 && self.version != CONTROLLED_VERSION => {}
                     Some(other) => {
                         return Err(format!(
                             "completed result has incompatible error_code {other:?}"
@@ -204,6 +222,10 @@ impl ExecOutcome {
             Outcome::Denied => self.reject_exit_code(ErrorCode::Denied)?,
             Outcome::TimedOut => self.reject_exit_code(ErrorCode::Timeout)?,
             Outcome::EnvironmentError => self.reject_exit_code(ErrorCode::EnvironmentFailed)?,
+            Outcome::Cancelled if self.version == CONTROLLED_VERSION => {
+                self.reject_exit_code(ErrorCode::Cancelled)?
+            }
+            Outcome::Cancelled => return Err("cancellation requires a controlled run".into()),
         }
         Ok(())
     }
@@ -256,6 +278,10 @@ mod tests {
                 ExecOutcome::environment_error(8),
                 "{\"version\":1,\"outcome\":\"environment_error\",\"exit_code\":null,\"error_code\":\"environment_failed\",\"duration_ms\":8}\n",
             ),
+            (
+                ExecOutcome::cancelled(15),
+                "{\"version\":3,\"outcome\":\"cancelled\",\"exit_code\":null,\"error_code\":\"cancelled\",\"duration_ms\":15}\n",
+            ),
         ];
         for (result, text) in examples {
             assert_eq!(result.to_json(), text);
@@ -266,6 +292,9 @@ mod tests {
     #[test]
     fn incompatible_versions_and_inconsistent_fields_are_rejected() {
         let cases = [
+            "{\"version\":1,\"outcome\":\"cancelled\",\"exit_code\":null,\"error_code\":\"cancelled\",\"duration_ms\":1}\n",
+            "{\"version\":3,\"outcome\":\"cancelled\",\"exit_code\":0,\"error_code\":\"cancelled\",\"duration_ms\":1}\n",
+            "{\"version\":3,\"outcome\":\"completed\",\"exit_code\":0,\"error_code\":\"export_incomplete\",\"duration_ms\":1}\n",
             "{\"version\":2,\"outcome\":\"completed\",\"exit_code\":0,\"error_code\":null,\"duration_ms\":1}\n",
             "{\"version\":1,\"outcome\":\"completed\",\"exit_code\":null,\"error_code\":null,\"duration_ms\":1}\n",
             "{\"version\":1,\"outcome\":\"denied\",\"exit_code\":0,\"error_code\":\"denied\",\"duration_ms\":1}\n",

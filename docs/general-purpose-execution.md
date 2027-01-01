@@ -1,6 +1,6 @@
 # capOS 作為通用執行環境
 
-研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的即時與延後審閱回寫、離線 Cargo 建置、兩階段 npm 建置、單次 `exec` 的結構化結果與資源報告、工作區分支及獨立產物匯出。專案 app 預設離線，可逐一核准受限的 HTTPS 目的地，持久 session 仍是提案。
+研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的即時與延後審閱回寫、離線 Cargo 建置、兩階段 npm 建置、單次 `exec` 的結構化結果與資源報告、一次性 VM 環境與程序控制、工作區分支及獨立產物匯出。專案 app 預設離線，可逐一核准受限的 HTTPS 目的地，持久 session 仍是提案。
 
 若要在隔離環境使用 Claude Code，請參考[只開放 Messages 推論](claude-code.md)。可先用 `target/capos claude --check` 進行離線驗證。
 
@@ -359,7 +359,7 @@ capos revoke
 
 即時審閱與延後套用都會在終端確認後重查原核准。若在等待確認時從另一個終端撤權，即使再核准相同設定，舊程序也無法寫回。延後審閱的變更集仍會保留，但失去原核准後無法再預覽或套用。
 
-執行 app 時不能另外傳入工作區、管線、互動式終端或網路授權。可用 `exec` 的資源選項進一步縮小預設上限。下表保留後續設計方向。
+使用 `exec --app` 時不能另外傳入工作區、管線、互動式終端或網路授權。可用 `exec` 的資源選項進一步縮小預設上限。下表保留後續設計方向。
 
 | 維度 | 合併規則 |
 | --- | --- |
@@ -424,6 +424,52 @@ capos env destroy "$id"                    # 可重複執行
 
 `inspect` 回報 `ready`、`busy`、`stale` 或 `cleanup_unconfirmed`。執行中拒絕銷毀。主機收到中斷訊號或發現父程序退出時會停止 helper 並等待回收。若主機程式被強制終止或回收未確認，`run`、`destroy` 都拒絕操作；請檢查 `residue` 所列目錄、helper 及暫存位置，確認原程序已結束再人工清理殘留。不要只依紀錄中的 PID 發送訊號，PID 可能已被重用。
 
+### 同連線程序控制
+
+`capos env run ID --control-fd FD [--tty] -- ...` 每次只啟動一個已核准的離線 app，沿用上節的檢查、時限與回收規則。呼叫端建立專用的 Unix stream socket pair，把其中一端作為 `FD`（大於 2，不能與標準串流共用）傳給 CLI，自己保留另一端。此通道不交給 helper 或 guest。沒有背景服務、重新連線或跨次操作；不能同時要求 `--artifact`。
+
+- **預設管線**：stdin 必須重新導向，關閉寫端送 EOF。stdout、stderr 分開傳送 guest 原始位元組，請同步排空兩者。不同於 `exec --pipe`，主機紀錄與診斷放在控制通道的最終事件中，不會占用 stderr。下游提早關閉造成寫入失敗時會停止 VM。
+- **`--tty`**：stdin、stdout 都須接終端。guest PTY 合併兩條輸出流，經 stdout 送出，大小跟隨主機視窗。按鍵、Ctrl-D、Ctrl-] 和終端還原規則同 `exec --tty`；Ctrl-C 中斷 guest 前景程序，不等同取消整台 VM。
+
+控制通道雙向使用 UTF-8 JSON，每行一筆，以 LF 結尾。等待就是持續讀取事件，直至 `finished`，並等待 CLI 退出。不要關閉控制通道來表示 stdin EOF。
+
+| 方向 | 訊息與語意 |
+| --- | --- |
+| 主機 → 呼叫端 | `{"event":"started","process":"…"}`：已啟動 helper，不保證 guest 已就緒。`process` 綁定環境與本次隨機值，請原樣傳回，不能用 PID 代替。 |
+| 呼叫端 → 主機 | `{"cancel":"…"}`：只接受本連線的 `process`。停止整個 VM（含子程序）並等待回收。每行最多 256 bytes，不含 LF。 |
+| 主機 → 呼叫端 | `{"event":"rejected"}`：格式或代號不符，包括過期或其他環境的代號。拒絕此要求，原程序繼續。 |
+| 主機 → 呼叫端 | `{"event":"finished","process":"…","result":{…},"audit":[…],"diagnostic":null}`：唯一最終事件。啟動前遭拒或失敗時可直接收到此事件，`process` 為 `null`。紀錄和診斷只供人閱讀，可能含不可信文字。 |
+
+`result` 沿用[結構化結果](#結構化結果)的欄位，這個介面固定使用 `version: 3`，無 `resources` 或匯出。明確取消且確認回收時，`outcome` 和 `error_code` 都是 `cancelled`，`exit_code` 為 `null`；若主機先觀察到自然退出，則回報命令結果。回收未確認時回報 `environment_error`，請再用 `env inspect` 檢查。CLI 在 `completed` 時回傳命令退出碼，其他情況回傳 2。控制通道斷線、要求超長或無法送出事件時會中止執行；結果缺失、截斷、重複、代號或版本不符都不能判為成功。
+
+以下 Python 範例以已核准的 `/bin/sh` app 執行 `cat`，將環境 ID 作為腳本第一個參數傳入。指定第二個參數 `cancel` 可改測取消。
+
+```python
+import json, socket, subprocess, sys
+
+client, child = socket.socketpair()
+fd = child.fileno()
+cmd = ["capos", "env", "run", sys.argv[1], "--control-fd", str(fd), "--", "-c", "cat"]
+with client, client.makefile("rb") as events, subprocess.Popen(
+    cmd, pass_fds=(fd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+) as proc:
+    child.close()
+    first = json.loads(events.readline())
+    if first["event"] != "started":
+        raise SystemExit(str(first))
+    token = first["process"]
+    if sys.argv[2:] == ["cancel"]:
+        client.sendall(json.dumps({"cancel": token}).encode() + b"\n")
+    out, err = proc.communicate(b"hello\n")  # 同時寫入、關閉 stdin 並排空兩條輸出流
+    last = json.loads(events.readline())
+    result = last["result"]
+    if (last["event"] != "finished" or last["process"] != token or events.read()
+            or result["version"] != 3 or result["outcome"] != "completed"
+            or result["error_code"] is not None or result["exit_code"] != 0 or proc.returncode != 0):
+        raise SystemExit(str(last))
+    print(out, err)
+```
+
 ### 工作區快照與分支
 
 使用已核准且離線的 `review` app。以下假設 `edit` 的入口是 `/bin/sh` 且允許這些參數。`run` 沿用該 app 的映像、入口、參數限制、工作目錄及環境設定，不能另選命令或追加主機掛載。
@@ -466,7 +512,7 @@ capos artifact discard "$batch_id"
 capos artifact prune --expired   # 直接移除所有已過期的產物批次，不處理變更集
 ```
 
-`--artifact PATH` 可重複指定，支援非串流的直接 `exec`（可搭配 `--result`，使用 `--review` 時須加 `--defer`），以及 `capos env run` 和 `capos snapshot run "$branch" --artifact report.txt -- ...`。指定後保留掛載名 `artifacts`，在 guest 建立獨立的 `/work/artifacts`，不擴大既有工作區或 scratch 權限。只允許相對路徑及其必要的父目錄，每個路徑最多 512 bytes、每批最多 64 個普通檔案、資料合計 64 MiB。封包仍受單次 VM 控制目錄配額限制。缺檔、額外輸出、連結、特殊檔案、超量及封包不完整都會拒絕整批。命令退出 0 但匯出失敗時，直接 `exec` 回傳 3（`export_incomplete`）。
+`--artifact PATH` 可重複指定，支援非串流的直接 `exec`（可搭配 `--result`，使用 `--review` 時須加 `--defer`），以及非串流的 `capos env run` 和 `capos snapshot run "$branch" --artifact report.txt -- ...`。指定後保留掛載名 `artifacts`，在 guest 建立獨立的 `/work/artifacts`，不擴大既有工作區或 scratch 權限。只允許相對路徑及其必要的父目錄，每個路徑最多 512 bytes、每批最多 64 個普通檔案、資料合計 64 MiB。封包仍受單次 VM 控制目錄配額限制。缺檔、額外輸出、連結、特殊檔案、超量及封包不完整都會拒絕整批。命令退出 0 但匯出失敗時，直接 `exec` 回傳 3（`export_incomplete`）。
 
 產物只有在執行成功後才保存。`artifact list` 從私人目錄驗證批次，`manifest.source` 指出來自直接執行或哪個分支，`created` 為 Unix 秒數。不要從混有 guest 輸出的 stderr 自動擷取 ID。批次由擁有者保管，獨立於快照、變更集與後續撤權；保存滿 24 小時就不能再取回，仍須清理。`get` 會驗證批次及檔案摘要，使用新檔、不保留執行權限，不覆寫既有檔案或連結。**內容仍不可信**，請存到安全位置，不要當成腳本、啟動設定或工具會自動讀取的檔案。
 

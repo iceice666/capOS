@@ -1,11 +1,11 @@
 //! One-shot environments. Store a binding, not a live grant, writable tree or
 //! command. Only a fresh profile and a matching staged input can launch a VM.
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use capos::handlers::Handler;
@@ -19,6 +19,9 @@ use super::{
     Limits, Mode, Profile, execute_vm, generation, invocation, lock_config, private_dir, profile_vm,
 };
 use crate::artifact::Export;
+use control::Control;
+
+mod control;
 
 #[derive(clap::Subcommand)]
 pub enum Action {
@@ -44,6 +47,12 @@ pub struct Options {
     project: PathBuf,
     #[command(flatten)]
     limits: Limits,
+    /// Stream stdio and control this run via a dedicated inherited Unix stream socket.
+    #[arg(long, value_name = "FD", conflicts_with = "artifacts")]
+    control_fd: Option<i32>,
+    /// Give the command a PTY instead of separate output streams.
+    #[arg(long, requires = "control_fd")]
+    tty: bool,
     /// Explicitly retain a file from /work/artifacts, not the workspace.
     #[arg(long = "artifact", value_name = "PATH")]
     artifacts: Vec<String>,
@@ -179,6 +188,8 @@ fn residue(root: &Path) -> Result<serde_json::Value> {
 }
 
 struct Owner {
+    id: String,
+    control: Option<Arc<Mutex<Control>>>,
     dir: PathBuf,
     scratch: OnceLock<PathBuf>,
     interrupts: Interrupts,
@@ -198,13 +209,20 @@ impl VmOwner for Owner {
     }
 
     fn started(&self, helper: u32) -> io::Result<()> {
-        fs::write(self.dir.join("helper"), helper.to_string())
+        fs::write(self.dir.join("helper"), helper.to_string())?;
+        if let Some(control) = &self.control {
+            control.lock().unwrap().started(&self.id)?;
+        }
+        Ok(())
     }
 
     fn poll(&self) -> io::Result<()> {
         // SAFETY: getppid has no arguments or memory preconditions.
         if self.interrupts.interrupted() || unsafe { libc::getppid() } != self.parent {
             return Err(io::Error::other("owner interrupted"));
+        }
+        if let Some(control) = &self.control {
+            control.lock().unwrap().poll()?;
         }
         Ok(())
     }
@@ -255,6 +273,20 @@ fn execute(
         vm = vm.with_artifacts(export.grant.clone());
     }
     binding.current(config)?;
+    if let Some(control) = &owner.control {
+        vm = if options.tty {
+            vm.with_terminal()
+        } else {
+            ensure!(!io::stdin().is_terminal(), "redirect stdin or use --tty");
+            vm.with_stdio()
+        };
+        // No exports or captured output in streaming mode. Keep audit and
+        // diagnostics off stderr: it may still be full when cancelled.
+        control.lock().unwrap().launching();
+        let mut audit = Vec::new();
+        let result = capos::runtime::execute(&vm, &command, grants, &mut audit);
+        return control.lock().unwrap().record(result, audit);
+    }
     let status = execute_vm(&vm, &command, grants)?;
     if status == ExitCode::SUCCESS
         && let Some(export) = output
@@ -268,6 +300,26 @@ fn execute(
 }
 
 pub fn run(config: Option<PathBuf>, action: Action) -> Result<ExitCode> {
+    let control = match &action {
+        Action::Run(options) => options
+            .control_fd
+            .map(Control::inherit)
+            .transpose()?
+            .map(|c| Arc::new(Mutex::new(c))),
+        _ => None,
+    };
+    let status = run_inner(config, action, control.clone());
+    if let Some(control) = control {
+        return Ok(control.lock().unwrap().finish(status));
+    }
+    status
+}
+
+fn run_inner(
+    config: Option<PathBuf>,
+    action: Action,
+    control: Option<Arc<Mutex<Control>>>,
+) -> Result<ExitCode> {
     let config = private_dir(config)?;
     let id = match &action {
         Action::Create { project, app } => {
@@ -327,6 +379,8 @@ pub fn run(config: Option<PathBuf>, action: Action) -> Result<ExitCode> {
     ensure!(leftover.is_null(), "cleanup unconfirmed: {leftover}");
     if let Action::Run(options) = action {
         let owner = Arc::new(Owner {
+            id: options.id.clone(),
+            control,
             dir: root.join("run"),
             scratch: OnceLock::new(),
             interrupts: Interrupts::install()?,
@@ -336,6 +390,9 @@ pub fn run(config: Option<PathBuf>, action: Action) -> Result<ExitCode> {
         fs::create_dir(&owner.dir)?;
         let result = execute(&config, &binding, owner.clone(), options);
         if let Err(cleanup) = owner.finish() {
+            if let Some(control) = &owner.control {
+                control.lock().unwrap().cleanup_failed();
+            }
             return match result {
                 Ok(_) => Err(cleanup),
                 Err(error) => Err(error.context(cleanup.to_string())),

@@ -62,7 +62,6 @@ impl Drop for Interrupts {
 
 pub(super) struct Terminal {
     saved: libc::termios,
-    interrupts: Interrupts,
     size: Option<(u16, u16)>,
     pending: Vec<u8>,
 }
@@ -85,7 +84,6 @@ impl Terminal {
         };
         let guard = Self {
             saved,
-            interrupts: Interrupts::install()?,
             size: None,
             pending: Vec::new(),
         };
@@ -101,9 +99,6 @@ impl Terminal {
     }
 
     pub fn update(&mut self, socket: Option<&mut UnixStream>) -> io::Result<()> {
-        if self.interrupts.interrupted() {
-            return Err(io::Error::other("terminal session interrupted"));
-        }
         let Some(socket) = socket else { return Ok(()) };
         if self.pending.is_empty() {
             // SAFETY: TIOCGWINSZ writes a winsize to the supplied pointer.

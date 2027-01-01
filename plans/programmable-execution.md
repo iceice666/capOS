@@ -33,8 +33,14 @@
 
 以 M5 的結果格式與既有管線、PTY 為起點，先讓擁有者在同一連線內啟動、讀寫、等待及取消命令。跨命令操作須有 M6 可存活的環境。程序代號綁定環境與本次執行，不接受任意主機 PID。
 
-- [ ] 測試雙向大量輸出、stdin EOF、下游提早關閉與終端大小變更。標明 PTY 與分離輸出流的差異。
-- [ ] 同時取消與自然退出只產生一個最終結果；測試子程序回收、過期代號及跨環境取消遭拒。
+- [x] 測試雙向大量輸出、stdin EOF、下游提早關閉與終端大小變更。標明 PTY 與分離輸出流的差異。
+- [x] 同時取消與自然退出只產生一個最終結果；測試子程序回收、過期代號及跨環境取消遭拒。
+
+[首版 `capos env run --control-fd`](../docs/general-purpose-execution.md#同連線程序控制)只控制本次一次性 VM。啟動時傳入專用 Unix socket，標準串流沿用管線或 PTY；控制通道回傳版本 3 的結果，取消不冒充命令退出碼。不支援跨命令重新接入。
+
+2027-01-01，Apple Silicon macOS arm64：`just check` 通過，`--lib exec_result` 3 通過、`--bin capos profile::environment` 2 通過（含分段訊息、非專用通道拒絕及回收失敗優先於取消）。`target/with-vm env CAPOS_REQUIRE_VM=1 cargo test -p capos --test vm -- --test-threads=1` 58 通過、0 跳過，其中 7 項 M7 實機案例驗證 5 MiB 二進位雙向傳輸與 EOF、偽造事件、下游和擁有者斷線、stderr 塞滿仍可取消、PTY 合流與尺寸變更及還原、取消與退出競爭、子程序與 helper 回收、PID／舊代號／跨環境取消遭拒、逾時與輸入變更。
+
+同日 `just host-test` 331 通過、0 失敗、28 略過（既有選用測試，需額外 CLI、登入、Nix 工具包或 npm 映像）。文件的 Python 範例已在新建的離線環境驗證正常完成和取消。Linux KVM 尚未實測。
 
 ## M8　資源計量與配額
 

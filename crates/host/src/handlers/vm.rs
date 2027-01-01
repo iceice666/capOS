@@ -106,6 +106,7 @@ enum Console {
 
 /// One foreground invocation. The owner may observe the host-created
 /// scratch location and ask the existing wait loop to stop its own child.
+/// An owner handles foreground signals itself, including in terminal mode.
 pub trait VmOwner: Send + Sync {
     fn staging(&self, scratch: &std::path::Path) -> io::Result<()>;
     fn started(&self, helper: u32) -> io::Result<()>;
@@ -303,6 +304,11 @@ impl Executor for VmExecutor {
             .map(|data| pipe::BootInput::bind(scratch.path(), data))
             .transpose()
             .map_err(|e| failed("boot input", &e))?;
+        // Install once, before entering raw mode, and restore signals last.
+        let interrupts = (matches!(self.console, Console::Terminal) && self.owner.is_none())
+            .then(Interrupts::install)
+            .transpose()
+            .map_err(|e| failed("terminal signals", &e))?;
         let mut pipes = if !matches!(self.console, Console::Capture) {
             // The proxy uses its own port and a read-only CA. Exports need
             // writable control files, which streaming guests never have.
@@ -418,6 +424,11 @@ impl Executor for VmExecutor {
                 }
                 if let Some(owner) = &self.owner {
                     owner.poll().map_err(|e| failed("owner", &e))?;
+                }
+                if interrupts.as_ref().is_some_and(Interrupts::interrupted) {
+                    return Err(Error::Failed(
+                        "microVM: terminal session interrupted".into(),
+                    ));
                 }
                 let now = Instant::now();
                 if now >= deadline {

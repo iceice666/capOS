@@ -8,6 +8,7 @@ capOS 是用 Rust 寫的能力式沙箱（capability-based sandbox），用來�
 | 離線跑指令、開啟終端或測試建置 | [`capos exec`](docs/general-purpose-execution.md#離線執行) | Linux microVM，主機需有 KVM 或使用 Apple Silicon |
 | 查看單次 VM 配置、取樣用量與超限原因 | [`capos exec --resources --result PATH`](docs/general-purpose-execution.md#單次資源報告) | Linux microVM |
 | 綁定工具和工作區輸入，每次在新 VM 執行 | [`capos env`](docs/general-purpose-execution.md#一次性-vm-環境) | 已核准且不使用共享快取的離線 app |
+| 串流讀寫、等待或取消這次 VM 執行 | [`capos env run --control-fd FD`](docs/general-purpose-execution.md#同連線程序控制) | 一次性離線環境，支援管線與 PTY |
 | 分支實驗並單獨取回報表 | [`capos snapshot`](docs/general-purpose-execution.md#工作區快照與分支)、[`capos artifact`](docs/general-purpose-execution.md#產物匯出) | 離線 review app 分支；直接 `exec` 也能匯出產物 |
 | 進入專案後自動在離線副本執行 zsh 或 fish | [`capos shell` 和 direnv hook](docs/shell.md) | Apple Silicon 上的 macOS 原生沙箱 |
 | 在專案副本中使用 AI 助理 | [`capos codex`](docs/codex.md)、[`capos claude`](docs/claude-code.md) | Apple Silicon 上的 macOS 原生沙箱，Claude Code 另支援 Linux microVM |
