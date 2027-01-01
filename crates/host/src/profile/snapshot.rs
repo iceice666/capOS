@@ -34,6 +34,9 @@ pub enum Action {
         branch: String,
         #[command(flatten)]
         limits: Limits,
+        /// Require a file in /work/artifacts, separate from branch changes.
+        #[arg(long = "artifact", value_name = "PATH")]
+        artifacts: Vec<String>,
         #[arg(last = true)]
         argv: Vec<String>,
     },
@@ -193,6 +196,7 @@ pub fn run(config: Option<PathBuf>, action: Action) -> Result<ExitCode> {
         }
         Action::Drop { id } => id,
     };
+    let id = id.clone();
     let (base, child) = id
         .split_once('.')
         .map_or((id.as_str(), None), |(a, b)| (a, Some(b)));
@@ -248,7 +252,14 @@ pub fn run(config: Option<PathBuf>, action: Action) -> Result<ExitCode> {
     }
     let restore = matches!(action, Action::Restore { .. });
     let (next, version) = copy(if restore { &input } else { &tree }, &branch)?;
-    if let Action::Run { argv, limits, .. } = action {
+    let mut output = None;
+    if let Action::Run {
+        argv,
+        limits,
+        artifacts,
+        ..
+    } = action
+    {
         let (profile, _) = origin.current(&config)?;
         let app = profile.app(&origin.app, &argv)?;
         let command = invocation(&app.tool, app.lang, vec![argv])?;
@@ -257,7 +268,11 @@ pub fn run(config: Option<PathBuf>, action: Action) -> Result<ExitCode> {
             app.tool.workspace.clone(),
             Handler::Workspace(Arc::new(work)),
         )];
-        let vm = profile_vm(profile.runtime.clone(), app.tool.rootfs.clone(), limits)?;
+        let mut vm = profile_vm(profile.runtime.clone(), app.tool.rootfs.clone(), limits)?;
+        output = crate::artifact::Export::prepare(Some(config.clone()), &artifacts, &[])?;
+        if let Some(export) = &output {
+            vm = vm.with_artifacts(export.grant.clone());
+        }
         let status = execute_vm(&vm, &command, grants)?;
         if status != ExitCode::SUCCESS {
             return Ok(status);
@@ -266,6 +281,9 @@ pub fn run(config: Option<PathBuf>, action: Action) -> Result<ExitCode> {
     {
         let _lock = lock_config(&config)?;
         origin.current(&config)?;
+        if let Some(export) = output {
+            export.publish(format!("snapshot:{id}:/work/artifacts"))?;
+        }
         publish(&branch, &next, version)?;
     }
     fs::remove_dir_all(old).context("branch updated but old copy cleanup failed")?;

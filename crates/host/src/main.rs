@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -17,8 +17,9 @@ use capos::handlers::net::{HttpDestination, Scope};
 use capos::handlers::{Captured, ExecResult, Handler, HandlerSet, Outcome};
 use capos::manifest::Manifest;
 use capos::runtime;
-use std::sync::Mutex;
 
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+mod artifact;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod changeset;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -125,6 +126,10 @@ enum Command {
     /// Run Codex CLI in macOS Seatbelt with only OpenAI Responses inference.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Codex(codex::Options),
+    /// List, retrieve or delete untrusted output files without applying edits.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    #[command(subcommand)]
+    Artifact(artifact::Action),
     /// Freeze an approved offline workspace and manage private branches.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     #[command(subcommand)]
@@ -181,40 +186,7 @@ enum Command {
         limits: Limits,
     },
     /// Run a Linux command in a fresh offline microVM or invoke an approved app.
-    Exec {
-        /// Use the approved app's entry, workspace and optional HTTPS destination.
-        #[arg(long, conflicts_with_all = ["workspaces", "scratch", "review", "pipe", "tty"])]
-        app: Option<String>,
-        #[arg(long, requires = "app")]
-        project: Option<PathBuf>,
-        #[arg(long, hide = true, requires = "app")]
-        profile: Option<String>,
-        /// Mount a directory read-only at /work/NAME. No implicit mounts.
-        #[arg(long = "workspace", value_name = "NAME=PATH")]
-        workspaces: Vec<String>,
-        /// Allow guest-only changes and discard them when the VM stops.
-        #[arg(long = "scratch", value_name = "NAME=PATH")]
-        scratch: Vec<String>,
-        #[command(flatten)]
-        limits: Limits,
-        /// Allow changes to one snapshot after successful execution and terminal review.
-        #[arg(long, value_name = "NAME=PATH")]
-        review: Option<String>,
-        /// Save a successful review export for later approval (24 hours).
-        #[arg(long)]
-        defer: bool,
-        #[command(flatten)]
-        streams: Streams,
-        /// Write one versioned JSON result to PATH. Direct non-interactive
-        /// exec only; PATH must be outside every granted workspace.
-        #[arg(long, value_name = "PATH")]
-        result: Option<PathBuf>,
-        #[command(flatten)]
-        metering: Metering,
-        /// Command and arguments inside the guest.
-        #[arg(last = true, required_unless_present = "app", value_name = "COMMAND")]
-        argv: Vec<String>,
-    },
+    Exec(ExecOptions),
     /// Runs a component with the handlers named on the command line.
     Run {
         component: PathBuf,
@@ -254,6 +226,45 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Approve::Ask)]
         approve: Approve,
     },
+}
+
+#[derive(clap::Args)]
+struct ExecOptions {
+    /// Use the approved app's entry, workspace and optional HTTPS destination.
+    #[arg(long, conflicts_with_all = ["workspaces", "scratch", "review", "pipe", "tty"])]
+    app: Option<String>,
+    #[arg(long, requires = "app")]
+    project: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "app")]
+    profile: Option<String>,
+    /// Mount a directory read-only at /work/NAME. No implicit mounts.
+    #[arg(long = "workspace", value_name = "NAME=PATH")]
+    workspaces: Vec<String>,
+    /// Allow guest-only changes and discard them when the VM stops.
+    #[arg(long = "scratch", value_name = "NAME=PATH")]
+    scratch: Vec<String>,
+    #[command(flatten)]
+    limits: Limits,
+    /// Allow changes to one snapshot after successful execution and terminal review.
+    #[arg(long, value_name = "NAME=PATH")]
+    review: Option<String>,
+    /// Save a successful review export for later approval (24 hours).
+    #[arg(long)]
+    defer: bool,
+    #[command(flatten)]
+    streams: Streams,
+    /// Write one versioned JSON result to PATH. Direct non-interactive
+    /// exec only; PATH must be outside every granted workspace.
+    #[arg(long, value_name = "PATH")]
+    result: Option<PathBuf>,
+    #[command(flatten)]
+    metering: Metering,
+    /// Require this relative file in /work/artifacts. Repeat for each output.
+    #[arg(long = "artifact", value_name = "PATH", conflicts_with_all = ["app", "pipe", "tty"])]
+    artifacts: Vec<String>,
+    /// Command and arguments inside the guest.
+    #[arg(last = true, required_unless_present = "app", value_name = "COMMAND")]
+    argv: Vec<String>,
 }
 
 #[derive(clap::Args, Default)]
@@ -413,6 +424,8 @@ fn real_main() -> Result<ExitCode> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         Command::Codex(options) => codex::run(cli.config_dir, options),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Artifact(action) => artifact::run(cli.config_dir, action),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Snapshot(action) => profile::snapshot::run(cli.config_dir, action),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::List { full } => changeset::list(cli.config_dir, full),
@@ -464,36 +477,23 @@ fn real_main() -> Result<ExitCode> {
                 defer,
             )
         }
-        Command::Exec {
-            app,
-            project,
-            profile,
-            workspaces,
-            scratch,
-            streams,
-            limits,
-            review,
-            defer,
-            result,
-            metering,
-            argv,
-        } => {
-            if let Some(result) = result {
-                return exec_with_result(
-                    cli.config_dir.clone(),
-                    result,
-                    metering,
-                    app,
-                    profile,
-                    workspaces,
-                    scratch,
-                    streams,
-                    limits,
-                    review,
-                    defer,
-                    argv,
-                );
+        Command::Exec(options) => {
+            if options.result.is_some() || !options.artifacts.is_empty() {
+                return exec_noninteractive(cli.config_dir, options);
             }
+            let ExecOptions {
+                app,
+                project,
+                profile,
+                workspaces,
+                scratch,
+                streams,
+                limits,
+                review,
+                defer,
+                argv,
+                ..
+            } = options;
             if let Some(name) = app {
                 #[cfg(any(
                     target_os = "linux",
@@ -760,6 +760,8 @@ struct PreparedExec {
     grants: HandlerSet,
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     receipt: changeset::Receipt,
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    export: Option<artifact::Export>,
 }
 
 enum LaunchFailure {
@@ -768,12 +770,18 @@ enum LaunchFailure {
 }
 
 struct ResultChannel {
-    file: std::fs::File,
+    file: Option<std::fs::File>,
     meter: Option<Meter>,
 }
 
 impl ResultChannel {
-    fn open(path: &Path, workspaces: &[PathBuf]) -> Result<Self> {
+    fn open(path: Option<&Path>, workspaces: &[PathBuf]) -> Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self {
+                file: None,
+                meter: None,
+            });
+        };
         let name = path
             .file_name()
             .ok_or_else(|| anyhow!("--result needs a file path"))?;
@@ -819,11 +827,17 @@ impl ResultChannel {
         let file = options
             .open(&resolved)
             .with_context(|| format!("cannot open result file {}", resolved.display()))?;
-        Ok(Self { file, meter: None })
+        Ok(Self {
+            file: Some(file),
+            meter: None,
+        })
     }
 
     fn write(&mut self, outcome: &ExecOutcome) -> Result<()> {
         use std::io::Write;
+        let Some(file) = &mut self.file else {
+            return Ok(());
+        };
         let json = match &self.meter {
             Some(meter) => outcome
                 .clone()
@@ -831,8 +845,8 @@ impl ResultChannel {
                 .to_json(),
             None => outcome.to_json(),
         };
-        self.file.write_all(json.as_bytes())?;
-        self.file.flush()?;
+        file.write_all(json.as_bytes())?;
+        file.flush()?;
         Ok(())
     }
 }
@@ -858,25 +872,17 @@ fn elapsed_ms(start: std::time::Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn exec_with_result(
-    config_dir: Option<PathBuf>,
-    result_path: PathBuf,
-    metering: Metering,
-    app: Option<String>,
-    profile: Option<String>,
-    workspaces: Vec<String>,
-    scratch: Vec<String>,
-    streams: Streams,
-    limits: Limits,
-    review: Option<String>,
-    defer: bool,
-    argv: Vec<String>,
-) -> Result<ExitCode> {
+fn exec_noninteractive(config_dir: Option<PathBuf>, options: ExecOptions) -> Result<ExitCode> {
     use std::time::Instant;
     let started = Instant::now();
-    let workspace_paths = granted_paths(&workspaces, &scratch, review.as_deref());
-    let mut channel = ResultChannel::open(&result_path, &workspace_paths)?;
+    let workspace_paths = granted_paths(
+        &options.workspaces,
+        &options.scratch,
+        options.review.as_deref(),
+    );
+    let mut channel = ResultChannel::open(options.result.as_deref(), &workspace_paths)?;
+    let metering = &options.metering;
+    let limits = &options.limits;
     if metering.resources {
         channel.meter = Some(Arc::new(Mutex::new(Resources {
             vcpus: limits.cpus.unwrap_or(2),
@@ -889,7 +895,7 @@ fn exec_with_result(
             control_exceeded: false,
         })));
     }
-    for name in metering.require_quota {
+    for name in &metering.require_quota {
         if !matches!(
             name.as_str(),
             "vcpus" | "guest-ram" | "timeout" | "control-file"
@@ -898,18 +904,11 @@ fn exec_with_result(
             bail!("unsupported required quota: {name:?}");
         }
     }
-    let prepared = match prepare_result_exec(
+    let prepared = match prepare_noninteractive(
         channel.meter.clone(),
         config_dir,
-        app,
-        profile,
-        &workspaces,
-        &scratch,
-        streams,
-        limits,
-        review,
-        defer,
-        &argv,
+        options,
+        &workspace_paths,
     ) {
         Ok(prepared) => prepared,
         Err(failure) => {
@@ -941,6 +940,16 @@ fn exec_with_result(
             exit_code,
             export_incomplete,
         }) => {
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+            let export_incomplete = export_incomplete
+                || (exit_code == 0
+                    && prepared.export.is_some_and(|export| {
+                        if let Err(error) = export.publish("exec:/work/artifacts".into()) {
+                            eprintln!("capos: artifact export failed: {error:#}");
+                            return true;
+                        }
+                        false
+                    }));
             let duration_ms = elapsed_ms(started);
             let outcome = if export_incomplete {
                 ExecOutcome::export_incomplete(duration_ms)
@@ -975,20 +984,25 @@ fn exec_with_result(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_result_exec(
+fn prepare_noninteractive(
     meter: Option<Meter>,
     config_dir: Option<PathBuf>,
-    app: Option<String>,
-    profile: Option<String>,
-    workspaces: &[String],
-    scratch: &[String],
-    streams: Streams,
-    limits: Limits,
-    review: Option<String>,
-    defer: bool,
-    argv: &[String],
+    options: ExecOptions,
+    inputs: &[PathBuf],
 ) -> std::result::Result<PreparedExec, LaunchFailure> {
+    let ExecOptions {
+        app,
+        profile,
+        workspaces,
+        scratch,
+        streams,
+        limits,
+        review,
+        defer,
+        argv,
+        artifacts,
+        ..
+    } = options;
     if app.is_some() || profile.is_some() {
         return Err(LaunchFailure::Denied(anyhow!(
             "--result is only supported for direct capos exec"
@@ -1001,7 +1015,16 @@ fn prepare_result_exec(
     }
     if review.is_some() && !defer {
         return Err(LaunchFailure::Denied(anyhow!(
-            "--result with --review requires --defer"
+            "--result or --artifact with --review requires --defer"
+        )));
+    }
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    let export = artifact::Export::prepare(config_dir.clone(), &artifacts, inputs)
+        .map_err(LaunchFailure::Denied)?;
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+    if !artifacts.is_empty() {
+        return Err(LaunchFailure::Denied(anyhow!(
+            "artifacts require microVM support"
         )));
     }
     let mut grants = HandlerSet::new();
@@ -1066,24 +1089,29 @@ fn prepare_result_exec(
         }
     }
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-    let executor = Arc::new(
-        vm_executor_with_rootfs(Some(limits), streams, None)
+    let executor = {
+        let mut vm = vm_executor_with_rootfs(Some(limits), streams, None)
             .map_err(LaunchFailure::Environment)?
-            .with_meter(meter),
-    );
+            .with_meter(meter);
+        if let Some(output) = &export {
+            vm = vm.with_artifacts(output.grant.clone());
+        }
+        Arc::new(vm)
+    };
     #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     let executor = vm_executor(Some(limits), streams).map_err(LaunchFailure::Environment)?;
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     let prepared = PreparedExec {
         executor,
-        argv: argv.to_vec(),
+        argv,
         grants,
         receipt,
+        export,
     };
     #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     let prepared = PreparedExec {
         executor,
-        argv: argv.to_vec(),
+        argv,
         grants,
     };
     Ok(prepared)

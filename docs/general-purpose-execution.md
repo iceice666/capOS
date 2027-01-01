@@ -1,6 +1,6 @@
 # capOS 作為通用執行環境
 
-研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的即時與延後審閱回寫、離線 Cargo 建置、兩階段 npm 建置和單次 `exec` 的結構化結果通道。專案 app 預設離線，可逐一核准受限的 HTTPS 目的地，持久 session 仍是提案。
+研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的即時與延後審閱回寫、離線 Cargo 建置、兩階段 npm 建置、單次 `exec` 的結構化結果與資源報告、工作區分支及獨立產物匯出。專案 app 預設離線，可逐一核准受限的 HTTPS 目的地，持久 session 仍是提案。
 
 若要在隔離環境使用 Claude Code，請參考[只開放 Messages 推論](claude-code.md)。可先用 `target/capos claude --check` 進行離線驗證。
 
@@ -422,6 +422,30 @@ capos snapshot drop "$b"        # 最後一個引用釋放後刪除基底
 基底只供讀取，分支與每次執行都完整複製（每次輸入最多 100,000 項、2 GiB），存於私人設定目錄。凍結時沿用原生審閱的過濾規則，略過 `.git`、`.gitignore` 規則排除的檔案和 `.env`、`.ssh` 等已知憑證路徑，拒絕硬連結；一般檔案內容仍可能含秘密。核准檔、VM 記憶體、程序和 HOME 不會複製到分支。建立時請避免同時修改來源；逐檔複製不是檔案系統的原子快照。
 
 不同分支可平行執行，同一分支忙碌時拒絕競爭操作。只有成功且完整匯出並重查核准後才替換分支。`review` 比對原始主機指紋，保存累計的可見檔案差異，沿用[延後審查](#延後審查)的 24 小時期限與衝突檢查。不匯出新增連結、類型變更或被排除的內容。撤權或重新核准後，舊快照與分支只能 `drop`，不會自動清除；請保存完整 ID 並明確釋放。已保存的變更集獨立存放，仍受原核准約束。
+
+### 產物匯出
+
+先準備與所有輸入分開的[私人目錄](#延後審查)，並使用含新版 `guest/init.sh` 的映像。Apple Silicon 可用 `just macos` 重建；Linux 請重新進入 `nix develop`。舊映像不支援輸出掛載，不會改用主機目錄。
+
+```sh
+capos exec --review src=./src --defer --scratch obj=./build \
+  --artifact report.txt -- sh -ec '
+    echo edit > src/example.txt
+    echo intermediate > obj/cache
+    echo passed > /work/artifacts/report.txt
+  '
+capos artifact list              # 每行一批 JSON，核對來源、路徑、大小、SHA-256
+capos list --full                # 變更集有獨立的 ID
+# 將兩個變數設為上述清單的完整 ID，選擇不存在的目的檔：
+capos artifact get "$batch_id" report.txt ./downloaded-report.txt
+capos discard "$change_set_id"   # 不套用原始碼修改，報表仍在
+capos artifact discard "$batch_id"
+capos artifact prune --expired   # 直接移除所有已過期的產物批次，不處理變更集
+```
+
+`--artifact PATH` 可重複指定，支援非串流的直接 `exec`（可搭配 `--result`，使用 `--review` 時須加 `--defer`），以及 `capos snapshot run "$branch" --artifact report.txt -- ...`。指定後保留掛載名 `artifacts`，在 guest 建立獨立的 `/work/artifacts`，不擴大既有工作區或 scratch 權限。只允許相對路徑及其必要的父目錄，每個路徑最多 512 bytes、每批最多 64 個普通檔案、資料合計 64 MiB。封包仍受單次 VM 控制目錄配額限制。缺檔、額外輸出、連結、特殊檔案、超量及封包不完整都會拒絕整批。命令退出 0 但匯出失敗時，直接 `exec` 回傳 3（`export_incomplete`）。
+
+產物只有在執行成功後才保存。`artifact list` 從私人目錄驗證批次，`manifest.source` 指出來自直接執行或哪個分支，`created` 為 Unix 秒數。不要從混有 guest 輸出的 stderr 自動擷取 ID。批次由擁有者保管，獨立於快照、變更集與後續撤權；保存滿 24 小時就不能再取回，仍須清理。`get` 會驗證批次及檔案摘要，使用新檔、不保留執行權限，不覆寫既有檔案或連結。**內容仍不可信**，請存到安全位置，不要當成腳本、啟動設定或工具會自動讀取的檔案。
 
 ### 清理過期變更集
 

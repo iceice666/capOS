@@ -2243,8 +2243,24 @@ fn snapshot_branches_isolate_edits_and_revalidate_review_and_cleanup() {
         let cmd = format!(
             "test ! -e .env; cat notes; rm delete; echo {value} > notes; echo {value} > added"
         );
-        assert_eq!(ok(&["snapshot", "run", branch, "--", "-ec", &cmd]), "host");
+        let cmd = format!("{cmd}; cp notes /work/artifacts/report");
+        assert_eq!(
+            ok(&[
+                "snapshot",
+                "run",
+                branch,
+                "--artifact",
+                "report",
+                "--",
+                "-ec",
+                &cmd
+            ]),
+            "host"
+        );
     }
+    let reports = ok(&["artifact", "list"]);
+    assert_eq!(reports.lines().count(), 2);
+    assert!(reports.contains(&a) && reports.contains(&b));
     assert!(
         !run(&[
             "snapshot",
@@ -2321,4 +2337,128 @@ fn snapshot_branches_isolate_edits_and_revalidate_review_and_cleanup() {
     );
     assert!(!private.join(format!("snapshot-{id}")).exists());
     assert_eq!(fs::read_to_string(notes).unwrap(), "changed again");
+}
+
+#[test]
+fn artifact_download_is_independent_of_review_and_never_overwrites() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let Some(vm) = vm_config() else { return };
+    let tmp = review::setup(&vm.helper, &vm.libkrun, &vm.rootfs);
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_capos"))
+            .current_dir(tmp.path())
+            .arg("--config-dir")
+            .arg(tmp.path().join("private"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::create_dir(tmp.path().join("scratch")).unwrap();
+    let out = run(&[
+        "exec",
+        "--artifact",
+        "report/test",
+        "--artifact",
+        "binary",
+        "--review",
+        "src=project/src",
+        "--defer",
+        "--scratch",
+        "obj=scratch",
+        "--",
+        "sh",
+        "-ec",
+        "echo new > src/notes; echo intermediate > obj/build; mkdir artifacts/report; printf report > artifacts/report/test; chmod +x artifacts/report/test; printf '\\000\\377' > artifacts/binary",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stderr).unwrap();
+    let set = log
+        .lines()
+        .find_map(|s| s.strip_prefix("capos: saved change set "))
+        .unwrap();
+    let listing = run(&["artifact", "list"]);
+    let batch: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+    assert_eq!(batch["manifest"]["source"], "exec:/work/artifacts");
+    let files = batch["manifest"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    let report = files.iter().find(|f| f["path"] == "report/test").unwrap();
+    assert_eq!(report["bytes"], 6);
+    assert_eq!(report["sha256"], format!("{:x}", Sha256::digest(b"report")));
+    let id = batch["id"].as_str().unwrap();
+    let get = |name: &str, dest: &str| run(&["artifact", "get", id, name, dest]);
+    assert!(get("report/test", "download").status.success());
+    assert!(run(&["discard", set]).status.success());
+    assert!(!get("binary", "download").status.success());
+    symlink("download", tmp.path().join("link")).unwrap();
+    assert!(!get("binary", "link").status.success());
+    assert!(!get("../binary", "out").status.success());
+    assert!(!get("binary", "private/output").status.success());
+    let dest = tmp.path().join("download");
+    assert_eq!(
+        fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(dest).unwrap(), b"report");
+    assert_eq!(
+        fs::read(tmp.path().join("project/src/notes")).unwrap(),
+        b"host\n"
+    );
+    assert!(!tmp.path().join("scratch/build").exists());
+    assert!(run(&["artifact", "discard", id]).status.success());
+    assert!(run(&["artifact", "list"]).stdout.is_empty());
+}
+
+#[test]
+fn artifact_errors_reject_the_whole_batch_and_pending_edits() {
+    let Some(vm) = vm_config() else { return };
+    let tmp = review::setup(&vm.helper, &vm.libkrun, &vm.rootfs);
+    for script in [
+        "ln -s ok bad",
+        "ln ok bad",
+        "mkfifo bad",
+        "true",
+        "touch bad extra",
+        "truncate -s 67108864 bad",
+        "touch bad; exit 7",
+    ] {
+        let result = tmp.path().join("result");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_capos"))
+            .current_dir(tmp.path())
+            .arg("--config-dir")
+            .arg(tmp.path().join("private"))
+            .args([
+                "exec",
+                "--result",
+                "result",
+                "--artifact",
+                "ok",
+                "--artifact",
+                "bad",
+                "--review",
+                "src=project/src",
+                "--defer",
+                "--",
+                "sh",
+                "-ec",
+                &format!("echo edit > src/notes; cd artifacts; echo ok > ok; {script}"),
+            ])
+            .output()
+            .unwrap();
+        let outcome = ExecOutcome::parse(&std::fs::read(result).unwrap()).unwrap();
+        if script.ends_with("exit 7") {
+            assert_eq!(out.status.code(), Some(7));
+        } else {
+            assert_eq!(out.status.code(), Some(3), "{script}: {out:?}");
+            assert_eq!(outcome.error_code, Some(ErrorCode::ExportIncomplete));
+        }
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("private"))
+                .unwrap()
+                .count(),
+            1,
+            "only catalog.toml should remain: {script}"
+        );
+    }
 }

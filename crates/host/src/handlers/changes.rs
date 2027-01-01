@@ -587,10 +587,14 @@ pub(crate) mod testing {
         }
 
         pub fn changes(self) -> Changes {
+            Changes::read(self.archive()).unwrap()
+        }
+
+        pub fn archive(self) -> File {
             let mut archive = self.0.into_inner().unwrap();
             archive.flush().unwrap();
             archive.rewind().unwrap();
-            Changes::read(archive).unwrap()
+            archive
         }
     }
 }

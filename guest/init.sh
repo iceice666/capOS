@@ -3,7 +3,7 @@
 #
 # The host shares a control directory as the virtiofs tag `capos-ctl`. It
 # holds:
-#   mounts   one line per granted workspace: "<virtiofs tag> <name> <ro|scratch|rw>"
+#   mounts   one line per granted workspace: "<virtiofs tag> <name> <ro|scratch|rw|out>"
 #   changes  an empty directory. For each `rw` workspace this script leaves
 #            `<tag>.tar` there: what the command changed in it
 #   run.sh   the command to run
@@ -44,7 +44,11 @@ fi
 mount -t tmpfs -o size=75%,mode=0700 tmpfs /layers || fail "cannot mount /layers"
 while read -r tag name mode; do
     mkdir -p "/work/$name" || fail "cannot create /work/$name"
-    if [ "$mode" = rw ] || [ "$mode" = scratch ]; then
+    if [ "$mode" = out ]; then
+        # No host directory backs this mount. Keep it on a separate filesystem
+        # so a file cannot have another hard link outside the output tree.
+        mount -t tmpfs -o mode=0700 tmpfs /work/artifacts || fail "cannot prepare artifacts"
+    elif [ "$mode" = rw ] || [ "$mode" = scratch ]; then
         mkdir -p "/layers/$tag/below" "/layers/$tag/above" "/layers/$tag/scratch"
         mount -t virtiofs -o ro "$tag" "/layers/$tag/below" || fail "cannot mount $name"
         # The three features that are turned off would leave marks in the
@@ -134,6 +138,14 @@ status=$?
 cd /
 packed=yes
 while read -r tag name mode; do
+    if [ "$mode" = out ]; then
+        # tar can silently skip sockets. Check for them and multiple names
+        # before packing, and preserve link entries for host-side rejection.
+        invalid=$(find /work/artifacts ! -type d ! \( -type f -links 1 \) -print -quit 2>> /ctl/stderr) || packed=no
+        [ -z "$invalid" ] || packed=no
+        tar --format=posix -C /work/artifacts -cf /ctl/changes/artifacts.tar . 2>> /ctl/stderr || packed=no
+        continue
+    fi
     [ "$mode" = rw ] || continue
     tar --xattrs --hard-dereference \
         --xattrs-include=trusted.overlay.opaque \

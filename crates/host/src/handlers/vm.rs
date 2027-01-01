@@ -41,6 +41,8 @@ use super::{
 #[cfg(target_os = "linux")]
 use crate::vm_helper::HelperMount;
 
+pub mod artifacts;
+use artifacts::ArtifactGrant;
 #[cfg(target_os = "macos")]
 mod history;
 #[cfg(target_os = "macos")]
@@ -109,6 +111,7 @@ pub struct VmExecutor {
     control_mib: Option<u32>,
     boot_input: Option<Vec<u8>>,
     meter: Option<Arc<Mutex<Resources>>>,
+    artifacts: Option<Arc<ArtifactGrant>>,
 }
 
 impl VmExecutor {
@@ -120,12 +123,19 @@ impl VmExecutor {
             control_mib: None,
             boot_input: None,
             meter: None,
+            artifacts: None,
         }
     }
 
     /// The CLI allocates a fresh meter for each single-shot execution.
     pub fn with_meter(mut self, meter: Option<Arc<Mutex<Resources>>>) -> Self {
         self.meter = meter;
+        self
+    }
+
+    /// Request an independent guest-only output tree for this run.
+    pub fn with_artifacts(mut self, grant: Arc<ArtifactGrant>) -> Self {
+        self.artifacts = Some(grant);
         self
     }
 
@@ -180,6 +190,14 @@ impl Executor for VmExecutor {
         // Turn every granted handler into a mount before anything starts, so
         // that a grant this executor cannot honour stops the whole call.
         let mut names: Vec<String> = Vec::with_capacity(grants.len());
+        if self.artifacts.is_some() {
+            if !matches!(self.console, Console::Capture) || !self.require_success {
+                return Err(Error::Denied(
+                    "artifacts require successful non-streaming execution".into(),
+                ));
+            }
+            names.push("artifacts".into());
+        }
         let mut mounts: Vec<(String, Arc<dyn Workspace>, Mount)> = Vec::new();
         let mut destinations: Vec<Arc<dyn Destination>> = Vec::new();
         for (name, handler) in grants {
@@ -237,6 +255,9 @@ impl Executor for VmExecutor {
                 fd: mount.dir.as_raw_fd(),
                 read_only: true,
             });
+        }
+        if self.artifacts.is_some() {
+            table.push_str("artifacts artifacts out\n");
         }
         std::fs::write(control.join("mounts"), table).map_err(|e| failed("mounts", &e))?;
         // Guest init uses this file's mtime as a clock floor. Write it only
@@ -441,6 +462,29 @@ impl Executor for VmExecutor {
                 last_lines(&log, 5)
             )));
         };
+        // Validate the entire output grant before handing any workspace to
+        // its export handler. Old images and partial transfers fail closed.
+        if let Some(grant) = &self.artifacts
+            && exit_code == 0
+        {
+            let received = (|| -> anyhow::Result<()> {
+                anyhow::ensure!(
+                    status.success() && read_result(&results, "packed").as_deref() == Some("ok\n"),
+                    "incomplete artifact transfer"
+                );
+                let file = open_result(&results, "changes/artifacts.tar")
+                    .ok_or_else(|| anyhow::anyhow!("missing artifact archive"))?;
+                grant.receive(file)
+            })();
+            if let Err(error) = received {
+                return Ok(ExecResult {
+                    exit_code,
+                    stdout: capture(&results, "stdout"),
+                    stderr: capture(&results, "stderr"),
+                    refused: vec![format!("artifacts: {error}")],
+                });
+            }
+        }
         // What the command changed in each workspace goes to the handler
         // of that workspace, which decides what to keep.
         let mut refused = Vec::new();

@@ -6,6 +6,8 @@ capOS 是用 Rust 寫的能力式沙箱（capability-based sandbox），用來�
 | --- | --- | --- |
 | 檢查 Wasm 元件匯入哪些主機函式，並限制實際操作 | `capos inspect`、`capos run` | Wasmtime，無需 VM |
 | 離線跑指令、開啟終端或測試建置 | [`capos exec`](docs/general-purpose-execution.md#離線執行) | Linux microVM，主機需有 KVM 或使用 Apple Silicon |
+| 查看單次 VM 配置、取樣用量與超限原因 | [`capos exec --resources --result PATH`](docs/general-purpose-execution.md#單次資源報告) | Linux microVM |
+| 分支實驗並單獨取回報表 | [`capos snapshot`](docs/general-purpose-execution.md#工作區快照與分支)、[`capos artifact`](docs/general-purpose-execution.md#產物匯出) | 離線 review app 分支；直接 `exec` 也能匯出產物 |
 | 進入專案後自動在離線副本執行 zsh 或 fish | [`capos shell` 和 direnv hook](docs/shell.md) | Apple Silicon 上的 macOS 原生沙箱 |
 | 在專案副本中使用 AI 助理 | [`capos codex`](docs/codex.md)、[`capos claude`](docs/claude-code.md) | Apple Silicon 上的 macOS 原生沙箱，Claude Code 另支援 Linux microVM |
 
