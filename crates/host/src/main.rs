@@ -130,6 +130,10 @@ enum Command {
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     #[command(subcommand)]
     Artifact(artifact::Action),
+    /// Manage approved offline environments. Every run starts a new VM.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    #[command(subcommand)]
+    Env(profile::environment::Action),
     /// Freeze an approved offline workspace and manage private branches.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     #[command(subcommand)]
@@ -425,6 +429,8 @@ fn real_main() -> Result<ExitCode> {
         Command::Codex(options) => codex::run(cli.config_dir, options),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Artifact(action) => artifact::run(cli.config_dir, action),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Env(action) => profile::environment::run(cli.config_dir, action),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Snapshot(action) => profile::snapshot::run(cli.config_dir, action),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]

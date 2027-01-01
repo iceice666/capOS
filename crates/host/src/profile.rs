@@ -23,6 +23,7 @@ use super::{Limits, execute_vm};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod agents;
 mod cache;
+pub(crate) mod environment;
 mod plan;
 pub(crate) mod snapshot;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -342,6 +343,10 @@ fn trusted(hash: &mut Sha256, root: &Path, path: &Path, directory: bool) -> Resu
     hash.update(meta.ctime().to_be_bytes());
     hash.update(meta.ctime_nsec().to_be_bytes());
     Ok(path)
+}
+
+fn generation(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
 fn active(config: &Path, root: &Path) -> PathBuf {

@@ -47,6 +47,11 @@ impl Snapshot {
         Self::capture_with(host, path, stage::WorkspaceCopy::default(), None)
     }
 
+    /// A caller-managed private copy for a single environment invocation.
+    pub fn capture_at(host: DirWorkspace, path: &Path, work: &Path) -> Outcome<Self> {
+        Self::capture_with(host, path, stage::WorkspaceCopy::default(), Some(work))
+    }
+
     /// When staging for execution, the caller owns the private scratch root
     /// and must keep it alive until the local changes have been collected.
     pub fn capture_codex(host: DirWorkspace, path: &Path, work: Option<&Path>) -> Outcome<Self> {
@@ -120,7 +125,19 @@ impl Snapshot {
         Ok(())
     }
 
+    /// Identify the input without retaining a copy between executions.
+    pub fn input_fingerprint(host: &DirWorkspace) -> Outcome<String> {
+        let tree = stage::WorkspaceCopy::default()
+            .inspect(&host.mount()?.dir, None)
+            .map_err(failed)?;
+        Ok(Self::hash_tree(&tree))
+    }
+
     pub fn fingerprint(&self) -> String {
+        Self::hash_tree(&self.baseline)
+    }
+
+    fn hash_tree(tree: &stage::Tree) -> String {
         use sha2::{Digest, Sha256};
         use std::os::unix::ffi::OsStrExt;
         fn path(hash: &mut Sha256, path: &Path) {
@@ -130,7 +147,7 @@ impl Snapshot {
         }
         let mut hash = Sha256::new();
         hash.update(b"capos-tree-v1");
-        for (name, node) in &self.baseline {
+        for (name, node) in tree {
             path(&mut hash, name);
             match node {
                 stage::Node::Directory(dev, ino, mode) => {

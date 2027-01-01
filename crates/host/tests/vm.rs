@@ -7,6 +7,8 @@
 #![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 
 mod common;
+#[path = "vm/environment.rs"]
+mod environment;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

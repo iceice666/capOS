@@ -13,9 +13,10 @@ use capos::handlers::fs::DirWorkspace;
 use capos::handlers::vm::{Snapshot, WorkspaceCopy};
 use capos::handlers::{Handler, Workspace};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use super::{Limits, Mode, Profile, execute_vm, invocation, lock_config, private_dir, profile_vm};
+use super::{
+    Limits, Mode, Profile, execute_vm, generation, invocation, lock_config, private_dir, profile_vm,
+};
 use crate::changeset::{Approval, Receipt};
 
 #[derive(clap::Subcommand)]
@@ -54,10 +55,6 @@ struct Origin {
     app: String,
     generation: String,
     baseline: String,
-}
-
-fn generation(token: &str) -> String {
-    format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
 impl Origin {

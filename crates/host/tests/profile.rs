@@ -739,3 +739,66 @@ fn snapshot_requires_review_and_cannot_bypass_argument_or_generation_checks() {
     f.ok(&["snapshot", "drop", &branch]);
     assert!(!f.private.join(format!("snapshot-{id}")).exists());
 }
+
+#[test]
+fn environment_is_bound_to_input_project_and_approval_generation() {
+    let f = Fixture::new();
+    let create = ["env", "create", "--app", "show"];
+    rejected(f.cli().args(create).output().unwrap(), "not approved");
+    f.approve();
+    let id = f.ok(&create);
+    let run = ["env", "run", &id];
+    rejected(
+        f.cli().args(run).args(["--", "--other"]).output().unwrap(),
+        "arguments outside catalog policy",
+    );
+    rejected(
+        f.cli()
+            .args(run)
+            .args(["--project", "src"])
+            .output()
+            .unwrap(),
+        "different environment project",
+    );
+    fs::write(f.root.join("src/new"), "change").unwrap();
+    rejected(f.cli().args(run).output().unwrap(), "workspace changed");
+    assert!(f.ok(&["env", "inspect", &id]).contains("stale"));
+    fs::remove_file(f.root.join("src/new")).unwrap();
+    f.ok(&["revoke"]);
+    rejected(f.cli().args(run).output().unwrap(), "not approved");
+    f.approve();
+    rejected(f.cli().args(run).output().unwrap(), "approval changed");
+    for _ in 0..2 {
+        f.ok(&["env", "destroy", &id]);
+    }
+    rejected(
+        f.cli().args(run).output().unwrap(),
+        "cannot open environment",
+    );
+    rejected(
+        f.cli()
+            .args(["env", "destroy", "../project"])
+            .output()
+            .unwrap(),
+        "invalid environment ID",
+    );
+}
+
+#[test]
+fn environment_interrupted_cleanup_leaves_evidence_and_prevents_reuse() {
+    let f = Fixture::new();
+    f.approve();
+    let id = f.ok(&["env", "create", "--app", "show"]);
+    let run = f.private.join(format!("env-{id}/run"));
+    fs::create_dir(&run).unwrap();
+    fs::write(run.join("scratch"), "/remaining/private-vm").unwrap();
+    let inspect = f.ok(&["env", "inspect", &id]);
+    assert!(inspect.contains("cleanup_unconfirmed") && inspect.contains("private-vm"));
+    for op in ["run", "destroy"] {
+        rejected(
+            f.cli().args(["env", op, &id]).output().unwrap(),
+            "private-vm",
+        );
+    }
+    assert!(run.exists());
+}

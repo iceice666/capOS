@@ -104,7 +104,16 @@ enum Console {
     Terminal,
 }
 
+/// One foreground invocation. The owner may observe the host-created
+/// scratch location and ask the existing wait loop to stop its own child.
+pub trait VmOwner: Send + Sync {
+    fn staging(&self, scratch: &std::path::Path) -> io::Result<()>;
+    fn started(&self, helper: u32) -> io::Result<()>;
+    fn poll(&self) -> io::Result<()>;
+}
+
 pub struct VmExecutor {
+    owner: Option<Arc<dyn VmOwner>>,
     config: VmConfig,
     require_success: bool,
     console: Console,
@@ -118,6 +127,7 @@ impl VmExecutor {
     pub fn new(config: VmConfig) -> Self {
         Self {
             config,
+            owner: None,
             require_success: false,
             console: Console::Capture,
             control_mib: None,
@@ -125,6 +135,11 @@ impl VmExecutor {
             meter: None,
             artifacts: None,
         }
+    }
+
+    pub fn with_owner(mut self, owner: Arc<dyn VmOwner>) -> Self {
+        self.owner = Some(owner);
+        self
     }
 
     /// The CLI allocates a fresh meter for each single-shot execution.
@@ -230,6 +245,11 @@ impl Executor for VmExecutor {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .map_err(|e| failed("no scratch directory", &e))?;
+        if let Some(owner) = &self.owner {
+            owner
+                .staging(scratch.path())
+                .map_err(|e| failed("owner", &e))?;
+        }
         let control = scratch.path().join("control");
         std::fs::create_dir(&control).map_err(|e| failed("no control directory", &e))?;
         std::fs::create_dir(control.join("changes"))
@@ -379,6 +399,9 @@ impl Executor for VmExecutor {
             Ok(())
         };
         check_usage(None)?;
+        if let Some(owner) = &self.owner {
+            owner.poll().map_err(|e| failed("owner", &e))?;
+        }
         let mut child = command
             .spawn()
             .map_err(|e| failed("cannot start the helper", &e))?;
@@ -386,9 +409,15 @@ impl Executor for VmExecutor {
         let deadline = started + self.config.timeout;
         let mut next_check = Instant::now();
         let mut wait = || -> Outcome<_> {
+            if let Some(owner) = &self.owner {
+                owner.started(child.id()).map_err(|e| failed("owner", &e))?;
+            }
             loop {
                 if let Some(status) = child.try_wait().map_err(|e| failed("wait", &e))? {
                     return Ok(Some(status));
+                }
+                if let Some(owner) = &self.owner {
+                    owner.poll().map_err(|e| failed("owner", &e))?;
                 }
                 let now = Instant::now();
                 if now >= deadline {

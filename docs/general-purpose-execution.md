@@ -401,6 +401,29 @@ capos discard "$full_id"
 
 拒絕或衝突會保留變更集。完成套用後刪除，包括只採納部分檔案的情況，未完整套用時回傳 3。變更集建立滿 24 小時就無法再用 `diff` 或 `apply`，檔案仍占用磁碟。
 
+### 一次性 VM 環境
+
+`capos env` 在私人設定目錄記錄已核准的離線 app、專案、核准世代摘要和輸入指紋，不儲存 VM 或可重用的授權。以下假設已核准 `edit`，入口是 `/bin/sh`，參數政策允許這些命令。建立和執行預設從目前目錄找專案，也可指定 `--project PATH`。
+
+```sh
+id=$(capos env create --app edit)
+capos env inspect "$id"                    # JSON
+capos env run "$id" --timeout 30 -- -ec 'pwd; ls'
+capos env run "$id" --artifact report -- -ec 'ls > /work/artifacts/report'
+capos env destroy "$id"                    # 可重複執行
+```
+
+每次 `run` 重查專案、核准、映像、參數政策與工作區指紋，再把這次檢查的副本交給新 VM。工作區內容改變時須建立新環境；撤權後重新核准也不能沿用原 ID。首版不接受 HTTPS 或跨次 Cargo 快取。每個環境一次只允許一個執行，其他環境可並行。
+
+| 狀態 | 存活範圍 |
+| --- | --- |
+| 工作區 | `ro` 維持唯讀；`scratch`、`review` 都是本次可寫、結束丟棄，不回寫主機 |
+| HOME、TMPDIR、Cargo target、程序 | 每次重新建立；停止 VM 後不保留背景程序或快取 |
+| 產物 | 只有明列的 `--artifact` 可獨立保存，依[產物匯出](#產物匯出)取回，不自動掛至下一次執行 |
+| 環境資料 | 保留到 `destroy`；要在多步之間延續修改請用[工作區快照與分支](#工作區快照與分支) |
+
+`inspect` 回報 `ready`、`busy`、`stale` 或 `cleanup_unconfirmed`。執行中拒絕銷毀。主機收到中斷訊號或發現父程序退出時會停止 helper 並等待回收。若主機程式被強制終止或回收未確認，`run`、`destroy` 都拒絕操作；請檢查 `residue` 所列目錄、helper 及暫存位置，確認原程序已結束再人工清理殘留。不要只依紀錄中的 PID 發送訊號，PID 可能已被重用。
+
 ### 工作區快照與分支
 
 使用已核准且離線的 `review` app。以下假設 `edit` 的入口是 `/bin/sh` 且允許這些參數。`run` 沿用該 app 的映像、入口、參數限制、工作目錄及環境設定，不能另選命令或追加主機掛載。
@@ -443,7 +466,7 @@ capos artifact discard "$batch_id"
 capos artifact prune --expired   # 直接移除所有已過期的產物批次，不處理變更集
 ```
 
-`--artifact PATH` 可重複指定，支援非串流的直接 `exec`（可搭配 `--result`，使用 `--review` 時須加 `--defer`），以及 `capos snapshot run "$branch" --artifact report.txt -- ...`。指定後保留掛載名 `artifacts`，在 guest 建立獨立的 `/work/artifacts`，不擴大既有工作區或 scratch 權限。只允許相對路徑及其必要的父目錄，每個路徑最多 512 bytes、每批最多 64 個普通檔案、資料合計 64 MiB。封包仍受單次 VM 控制目錄配額限制。缺檔、額外輸出、連結、特殊檔案、超量及封包不完整都會拒絕整批。命令退出 0 但匯出失敗時，直接 `exec` 回傳 3（`export_incomplete`）。
+`--artifact PATH` 可重複指定，支援非串流的直接 `exec`（可搭配 `--result`，使用 `--review` 時須加 `--defer`），以及 `capos env run` 和 `capos snapshot run "$branch" --artifact report.txt -- ...`。指定後保留掛載名 `artifacts`，在 guest 建立獨立的 `/work/artifacts`，不擴大既有工作區或 scratch 權限。只允許相對路徑及其必要的父目錄，每個路徑最多 512 bytes、每批最多 64 個普通檔案、資料合計 64 MiB。封包仍受單次 VM 控制目錄配額限制。缺檔、額外輸出、連結、特殊檔案、超量及封包不完整都會拒絕整批。命令退出 0 但匯出失敗時，直接 `exec` 回傳 3（`export_incomplete`）。
 
 產物只有在執行成功後才保存。`artifact list` 從私人目錄驗證批次，`manifest.source` 指出來自直接執行或哪個分支，`created` 為 Unix 秒數。不要從混有 guest 輸出的 stderr 自動擷取 ID。批次由擁有者保管，獨立於快照、變更集與後續撤權；保存滿 24 小時就不能再取回，仍須清理。`get` 會驗證批次及檔案摘要，使用新檔、不保留執行權限，不覆寫既有檔案或連結。**內容仍不可信**，請存到安全位置，不要當成腳本、啟動設定或工具會自動讀取的檔案。
 
