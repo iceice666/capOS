@@ -380,3 +380,184 @@ fn controlled_cancellation_does_not_wait_for_a_full_stderr_pipe() {
     assert_eq!(channel.finish(Some(&id)).outcome, Outcome::Cancelled);
     assert_eq!(child.wait_with_output().unwrap().status.code(), Some(2));
 }
+
+mod forward {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+
+    const SERVICE: &str = r#"
+        mkdir /tmp/site
+        echo private-service >/tmp/site/index.html
+        httpd -f -p 127.0.0.1:8181 -h /tmp/site &
+        pid=$!
+        read line
+        kill "$pid"
+        read line
+    "#;
+
+    fn start(f: &Fixture, env: &str, host: u16) -> (Child, Channel, String) {
+        let (mut cmd, mut channel) = Channel::command(f, env, "20");
+        let child = cmd
+            .args(["--forward", &format!("{host}:8181"), "--", "-ec", SERVICE])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(cmd);
+        let id = channel.started(env);
+        (child, channel, id)
+    }
+
+    fn address(channel: &mut Channel, id: &str) -> SocketAddrV4 {
+        let event = channel.event("forwarded");
+        assert_eq!(event["process"], id);
+        assert_eq!(event["guest"], 8181);
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, event["host"].as_u64().unwrap() as u16)
+    }
+
+    fn client(addr: SocketAddrV4) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        stream.write_all(b"GET / HTTP/1.0\r\n").unwrap();
+        stream
+    }
+
+    fn get(addr: SocketAddrV4) {
+        let mut stream = client(addr);
+        stream.write_all(b"\r\n").unwrap();
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .unwrap_or_else(|e| panic!("{e}: {response:?}"));
+        assert!(response.ends_with("private-service\n"), "{response:?}");
+    }
+
+    fn closed(addr: SocketAddrV4, mut stream: TcpStream) {
+        match stream.read(&mut [0; 1]) {
+            Ok(0) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+            other => panic!("forward still connected: {other:?}"),
+        }
+        assert!(TcpStream::connect(addr).is_err());
+    }
+
+    #[test]
+    fn forward_requires_a_control_connection_and_exact_port_pair() {
+        for value in [
+            "0:8080",
+            "0:0",
+            "8080:65536",
+            "0.0.0.0:8080:8080",
+            "8080:host:80",
+        ] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_capos"));
+            cmd.args(["env", "run", "bad-id", "--forward", value]);
+            if value != "0:8080" {
+                cmd.args(["--control-fd", "3"]);
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(2));
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("--forward"),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_exit_withdraws_the_listener_and_current_connections() {
+        let Some(f) = Fixture::new() else { return };
+        let env = f.create();
+        let (mut child, mut channel, id) = start(&f, &env, 0);
+        let addr = address(&mut channel, &id);
+        let open = client(addr);
+        for _ in 0..6 {
+            get(addr);
+        }
+        child.stdin.as_mut().unwrap().write_all(b"stop\n").unwrap();
+        closed(addr, open);
+        assert!(child.try_wait().unwrap().is_none());
+        child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+        assert!(child.wait_with_output().unwrap().status.success());
+        assert_eq!(channel.finish(Some(&id)).exit_code, Some(0));
+    }
+
+    #[test]
+    fn revocation_and_disconnect_stop_forwarding_and_the_vm() {
+        for revoke in [false, true] {
+            let Some(f) = Fixture::new() else { return };
+            let env = f.create();
+            let (child, mut channel, id) = start(&f, &env, 0);
+            let addr = address(&mut channel, &id);
+            let open = client(addr);
+            get(addr);
+            if revoke {
+                f.ok(&["revoke"]);
+                assert_eq!(channel.finish(Some(&id)).outcome, Outcome::EnvironmentError);
+            } else {
+                drop(channel);
+            }
+            closed(addr, open);
+            assert_eq!(child.wait_with_output().unwrap().status.code(), Some(2));
+            assert!(f.inspect(&env)["residue"].is_null());
+        }
+    }
+
+    #[test]
+    fn port_conflict_does_not_replace_a_different_environment() {
+        let Some(f) = Fixture::new() else { return };
+        let (first, mut peer, a) = start(&f, &f.create(), 0);
+        let addr = address(&mut peer, &a);
+        let (other, channel, b) = start(&f, &f.create(), addr.port());
+        assert_eq!(channel.finish(Some(&b)).outcome, Outcome::EnvironmentError);
+        assert_eq!(other.wait_with_output().unwrap().status.code(), Some(2));
+        get(addr);
+        peer.cancel(&a);
+        assert_eq!(peer.finish(Some(&a)).outcome, Outcome::Cancelled);
+        assert_eq!(first.wait_with_output().unwrap().status.code(), Some(2));
+        assert!(TcpStream::connect(addr).is_err());
+    }
+
+    #[test]
+    fn guest_http_is_private_and_cannot_dial_the_host_or_other_vms() {
+        let Some(f) = Fixture::new() else { return };
+        let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = host.local_addr().unwrap().port();
+        let env = f.create();
+        let script = format!(
+            r#"
+            mkdir /tmp/site
+            echo local-only >/tmp/site/index.html
+            httpd -p 127.0.0.1:{port} -h /tmp/site
+            curl -fsS --max-time 2 http://127.0.0.1:{port}/
+            read line
+        "#
+        );
+        let (mut child, mut channel, id) = Channel::start(&f, &env, &script);
+        let mut output = [0; 11];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut output)
+            .unwrap();
+        assert_eq!(&output, b"local-only\n");
+        // Simultaneous binds already prove the sockets are in different stacks.
+        let denied = format!(
+            r#"for addr in TCP4:127.0.0.1:{port} TCP4:192.168.1.1:80 TCP4:192.0.2.1:443 VSOCK-CONNECT:2:1030 VSOCK-CONNECT:2:1031; do
+            if timeout 2 socat -u /dev/null "$addr"; then exit 9; fi
+        done"#
+        );
+        f.ok(&["env", "run", &f.create(), "--", "-ec", &denied]);
+        host.set_nonblocking(true).unwrap();
+        assert!(host.accept().is_err());
+        drop(host);
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        channel.cancel(&id);
+        assert_eq!(channel.finish(Some(&id)).outcome, Outcome::Cancelled);
+        assert_eq!(child.wait_with_output().unwrap().status.code(), Some(2));
+    }
+}

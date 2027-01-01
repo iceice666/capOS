@@ -96,6 +96,10 @@ impl Control {
         Ok(())
     }
 
+    pub fn forwarded(&mut self, host: u16, guest: u16) -> io::Result<()> {
+        self.send(json!({"event":"forwarded", "process":self.process, "host":host, "guest":guest}))
+    }
+
     pub fn poll(&mut self) -> io::Result<()> {
         // Bound both memory and work per helper poll, even without a newline.
         let mut buf = [0; 256];

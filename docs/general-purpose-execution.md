@@ -470,6 +470,30 @@ with client, client.makefile("rb") as events, subprocess.Popen(
     print(out, err)
 ```
 
+### 本機服務與連接埠轉送
+
+離線 VM 內有私人 loopback，不必轉送就能在同一次執行中測試服務。以下例子只在 VM 內提供測試頁：
+
+```sh
+capos exec -- sh -ec 'mkdir /tmp/site; echo ready >/tmp/site/index.html
+  httpd -p 127.0.0.1:8080 -h /tmp/site
+  curl -fsS http://127.0.0.1:8080/'
+```
+
+需要主機預覽時，只有擁有者能在[同連線程序控制](#同連線程序控制)的啟動參數加上 `--forward HOST:GUEST`。例如把上節 Python 的 `cmd` 改為：
+
+```python
+cmd = ["capos", "env", "run", sys.argv[1], "--control-fd", str(fd),
+       "--forward", "0:8080", "--timeout", "60", "--", "-ec",
+       "mkdir /tmp/site; echo preview >/tmp/site/index.html; exec httpd -f -p 127.0.0.1:8080 -h /tmp/site"]
+```
+
+在 `started` 後再讀一行事件，確認是 `{"event":"forwarded","process":"…","host":49152,"guest":8080}` 且代號相符，才向 `http://127.0.0.1:49152/` 發出請求（以實際 `host` 為準）。預覽完送出 `cancel` 並等候 `finished`，預期結果為 `cancelled`。若未偵測到服務，可能只有 `finished`，沒有 `forwarded`。指定主機埠 `0` 由系統選埠；指定非零埠若衝突則中止本次 VM，不改用其他埠。
+
+一次只轉送一個 IPv4 TCP 埠，方向是主機 `127.0.0.1:HOST` 到本次 VM 的 `127.0.0.1:GUEST`，最多四條同時傳輸的連線。沒有主機對外監聽、反向撥號、其他 VM 或 LAN 路由。控制目錄唯讀，兩個額外 vsock 埠只對應本次執行的資料與服務狀態。guest 約每 50 ms 檢查原監聽 socket，消失後主機關閉轉送及現有連線，不跟隨下一個服務。服務狀態是 guest 提示，不是身分證明。主機在轉送期間持續檢查核准世代；撤權、取消、控制連線斷開、逾時或程序結束都會關閉監聽和既有連線，不支援背景轉送。
+
+**主機上的其他程序也可連入。** loopback 不驗證身分；服務須自行認證，請勿開放敏感內容。VM 內的程式可控制回應，勿將預覽當成可信網站。
+
 ### 工作區快照與分支
 
 使用已核准且離線的 `review` app。以下假設 `edit` 的入口是 `/bin/sh` 且允許這些參數。`run` 沿用該 app 的映像、入口、參數限制、工作目錄及環境設定，不能另選命令或追加主機掛載。

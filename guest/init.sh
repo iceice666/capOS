@@ -60,10 +60,11 @@ while read -r tag name mode; do
     fi
 done < /ctl/mounts
 
+# A private loopback even on offline boots. This does not attach a NIC.
+ip link set lo up || fail "cannot start guest loopback"
 if [ -f /ctl/ca.pem ]; then
     # There is no network device. Programs reach the host's proxy through a
     # local port that socat carries over vsock.
-    ip link set lo up
     socat TCP-LISTEN:3128,bind=127.0.0.1,fork,reuseaddr VSOCK-CONNECT:2:1024 &
     tries=0
     until (exec 3<>/dev/tcp/127.0.0.1/3128) 2>/dev/null; do

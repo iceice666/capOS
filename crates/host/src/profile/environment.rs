@@ -2,6 +2,7 @@
 //! command. Only a fresh profile and a matching staged input can launch a VM.
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read};
+use std::num::NonZeroU16;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -50,6 +51,9 @@ pub struct Options {
     /// Stream stdio and control this run via a dedicated inherited Unix stream socket.
     #[arg(long, value_name = "FD", conflicts_with = "artifacts")]
     control_fd: Option<i32>,
+    /// Expose one guest TCP service to all host loopback clients (0 selects a free host port).
+    #[arg(long, requires = "control_fd", value_name = "HOST:GUEST", value_parser = ports)]
+    forward: Option<(u16, NonZeroU16)>,
     /// Give the command a PTY instead of separate output streams.
     #[arg(long, requires = "control_fd")]
     tty: bool,
@@ -58,6 +62,11 @@ pub struct Options {
     artifacts: Vec<String>,
     #[arg(last = true)]
     argv: Vec<String>,
+}
+
+fn ports(raw: &str) -> Result<(u16, NonZeroU16)> {
+    let (host, guest) = raw.split_once(':').context("expected HOST:GUEST")?;
+    Ok((host.parse()?, guest.parse()?))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -188,6 +197,7 @@ fn residue(root: &Path) -> Result<serde_json::Value> {
 }
 
 struct Owner {
+    approval: Option<(PathBuf, String)>,
     id: String,
     control: Option<Arc<Mutex<Control>>>,
     dir: PathBuf,
@@ -216,10 +226,24 @@ impl VmOwner for Owner {
         Ok(())
     }
 
+    fn forwarded(&self, host: u16, guest: u16) -> io::Result<()> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing owner connection"))?
+            .lock()
+            .unwrap()
+            .forwarded(host, guest)
+    }
+
     fn poll(&self) -> io::Result<()> {
         // SAFETY: getppid has no arguments or memory preconditions.
         if self.interrupts.interrupted() || unsafe { libc::getppid() } != self.parent {
             return Err(io::Error::other("owner interrupted"));
+        }
+        if let Some((path, expected)) = &self.approval
+            && !fs::read_to_string(path).is_ok_and(|token| generation(&token) == *expected)
+        {
+            return Err(io::Error::other("forward approval revoked"));
         }
         if let Some(control) = &self.control {
             control.lock().unwrap().poll()?;
@@ -280,6 +304,9 @@ fn execute(
             ensure!(!io::stdin().is_terminal(), "redirect stdin or use --tty");
             vm.with_stdio()
         };
+        if let Some((host, guest)) = options.forward {
+            vm = vm.with_forward(host, guest);
+        }
         // No exports or captured output in streaming mode. Keep audit and
         // diagnostics off stderr: it may still be full when cancelled.
         control.lock().unwrap().launching();
@@ -379,6 +406,12 @@ fn run_inner(
     ensure!(leftover.is_null(), "cleanup unconfirmed: {leftover}");
     if let Action::Run(options) = action {
         let owner = Arc::new(Owner {
+            approval: options.forward.map(|_| {
+                (
+                    super::active(&config, &binding.project),
+                    binding.generation.clone(),
+                )
+            }),
             id: options.id.clone(),
             control,
             dir: root.join("run"),

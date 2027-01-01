@@ -5,7 +5,7 @@
 //! (`capos vm-helper`). Everything the VM can reach is listed here: a
 //! read-only root, the control directory, one virtiofs device per granted
 //! workspace and, only when asked, vsock ports for local pipes
-//! and the host proxy or a single startup input. There is no network device.
+//! and the host proxy, startup input or a foreground port forward. There is no network device.
 
 use std::ffi::{CString, c_char};
 use std::os::unix::ffi::OsStrExt;
@@ -23,6 +23,8 @@ pub const CONTROL_TAG: &str = "capos-ctl";
 pub const PIPE_PORTS: [u32; 4] = [1025, 1026, 1027, 1028];
 /// One read-only, single-use bootstrap input, only when explicitly provided.
 pub const BOOT_INPUT_PORT: u32 = 1029;
+pub(crate) const FORWARD_DATA: u32 = 1030;
+pub(crate) const FORWARD_WATCH: u32 = 1031;
 /// The vsock port `guest/init.sh` forwards the proxy port to.
 const PROXY_VSOCK_PORT: u32 = 1024;
 
@@ -190,6 +192,11 @@ pub fn enter(
             };
             if pipe {
                 for port in PIPE_PORTS {
+                    connect(port, &control.with_file_name(port.to_string()))?;
+                }
+            }
+            if pipe && control.join("forward-port").is_file() {
+                for port in [FORWARD_DATA, FORWARD_WATCH] {
                     connect(port, &control.with_file_name(port.to_string()))?;
                 }
             }

@@ -10,7 +10,8 @@
 //!   changes go to the workspace handler as one export, which checks them,
 //! - no network device. When it is granted destinations, it gets one
 //!   channel to a [`Proxy`] on the host, which passes each HTTP request to
-//!   those destination handlers. Otherwise it has no channel out at all.
+//!   those destination handlers. An owned offline stream can instead expose
+//!   one explicit inbound loopback port for the duration of the call.
 //!
 //! The VM runs in a helper process (see [`crate::vm_helper`]) because libkrun
 //! takes over the process that starts it.
@@ -18,6 +19,7 @@
 use crate::exec_result::Resources;
 use std::fs::File;
 use std::io::{self, Read};
+use std::num::NonZeroU16;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -47,6 +49,7 @@ use artifacts::ArtifactGrant;
 mod history;
 #[cfg(target_os = "macos")]
 pub use history::HistoryFiles;
+mod forward;
 mod native_review;
 mod pipe;
 mod reviewed;
@@ -111,10 +114,14 @@ pub trait VmOwner: Send + Sync {
     fn staging(&self, scratch: &std::path::Path) -> io::Result<()>;
     fn started(&self, helper: u32) -> io::Result<()>;
     fn poll(&self) -> io::Result<()>;
+    fn forwarded(&self, _host: u16, _guest: u16) -> io::Result<()> {
+        Err(io::Error::other("owner does not support forwarding"))
+    }
 }
 
 pub struct VmExecutor {
     owner: Option<Arc<dyn VmOwner>>,
+    forward: Option<(u16, NonZeroU16)>,
     config: VmConfig,
     require_success: bool,
     console: Console,
@@ -129,6 +136,7 @@ impl VmExecutor {
         Self {
             config,
             owner: None,
+            forward: None,
             require_success: false,
             console: Console::Capture,
             control_mib: None,
@@ -140,6 +148,12 @@ impl VmExecutor {
 
     pub fn with_owner(mut self, owner: Arc<dyn VmOwner>) -> Self {
         self.owner = Some(owner);
+        self
+    }
+
+    /// One explicitly requested host loopback listener for this offline VM.
+    pub fn with_forward(mut self, host: u16, guest: NonZeroU16) -> Self {
+        self.forward = Some((host, guest));
         self
     }
 
@@ -283,8 +297,25 @@ impl Executor for VmExecutor {
         std::fs::write(control.join("mounts"), table).map_err(|e| failed("mounts", &e))?;
         // Guest init uses this file's mtime as a clock floor. Write it only
         // after all workspace copies are complete.
-        std::fs::write(control.join("run.sh"), command_line(argv))
-            .map_err(|e| failed("run.sh", &e))?;
+        let mut script = command_line(argv);
+        let mut forward = if let Some((host, guest)) = self.forward {
+            if self.owner.is_none()
+                || matches!(self.console, Console::Capture)
+                || !destinations.is_empty()
+            {
+                return Err(Error::Denied(
+                    "forwarding requires an owned offline stream".into(),
+                ));
+            }
+            script.insert_str(0, "/bin/sh /ctl/forward.sh </dev/null >/dev/null 2>&1 &\n");
+            Some(
+                forward::Forward::prepare(scratch.path(), host, guest)
+                    .map_err(|e| failed("forward setup", &e))?,
+            )
+        } else {
+            None
+        };
+        std::fs::write(control.join("run.sh"), script).map_err(|e| failed("run.sh", &e))?;
 
         // The proxy's socket is beside the control directory, not in it. The
         // guest reaches it only through the one vsock port the helper opens.
@@ -424,6 +455,13 @@ impl Executor for VmExecutor {
                 }
                 if let Some(owner) = &self.owner {
                     owner.poll().map_err(|e| failed("owner", &e))?;
+                    if let Some(relay) = &mut forward
+                        && !relay
+                            .pump(owner.as_ref())
+                            .map_err(|e| failed("forward", &e))?
+                    {
+                        forward = None;
+                    }
                 }
                 if interrupts.as_ref().is_some_and(Interrupts::interrupted) {
                     return Err(Error::Failed(
@@ -451,6 +489,7 @@ impl Executor for VmExecutor {
             }
         };
         let waited = wait();
+        drop(forward);
         if let Some(meter) = &self.meter {
             meter.lock().unwrap().helper_elapsed_ms = Some(started.elapsed().as_millis() as u64);
         }
