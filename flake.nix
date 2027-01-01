@@ -157,6 +157,12 @@
                 guest.nodejs-slim.npm
               ];
             };
+            guest-rootfs-pip = mkGuestRootfs pkgs {
+              extraPackages = guest: [
+                guest.python3
+                guest.python3Packages.pip
+              ];
+            };
             guest-rootfs-cargo = mkGuestRootfs pkgs {
               extraPackages = guest: [
                 guest.cargo

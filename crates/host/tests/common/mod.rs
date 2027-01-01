@@ -1,6 +1,7 @@
 //! Helpers shared by the integration tests.
 #![allow(dead_code)] // Each test file uses a different part of this module.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -119,6 +120,16 @@ pub struct Upstream {
 #[derive(Default)]
 struct Gate(Mutex<bool>, Condvar);
 
+impl Gate {
+    fn wait(&self) {
+        let open = self.0.lock().unwrap();
+        let _ = self
+            .1
+            .wait_timeout_while(open, Duration::from_secs(30), |open| !*open)
+            .unwrap();
+    }
+}
+
 /// 1 MiB of bytes that do not repeat at any shorter distance that matters
 /// here, so that a piece that is lost, doubled or moved shows.
 pub fn block() -> &'static [u8] {
@@ -143,14 +154,20 @@ pub fn megabytes(count: usize) -> Vec<u8> {
 
 impl Upstream {
     pub fn http() -> Self {
-        Self::start(false)
+        Self::start(false, BTreeMap::new())
     }
 
     pub fn https() -> Self {
-        Self::start(true)
+        Self::https_files(BTreeMap::new())
     }
 
-    fn start(tls: bool) -> Self {
+    /// Serve fixed test files alongside the usual endpoints.
+    pub fn https_files(files: BTreeMap<String, Vec<u8>>) -> Self {
+        Self::start(true, files)
+    }
+
+    fn start(tls: bool, files: BTreeMap<String, Vec<u8>>) -> Self {
+        let files = Arc::new(files);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -170,6 +187,7 @@ impl Upstream {
                 let Ok(stream) = stream else { continue };
                 let log = log.clone();
                 let gate = waiting.clone();
+                let files = files.clone();
                 let config = config.clone();
                 std::thread::spawn(move || {
                     let _ = match config {
@@ -177,9 +195,14 @@ impl Upstream {
                             let Ok(session) = rustls::ServerConnection::new(config) else {
                                 return;
                             };
-                            answer(rustls::StreamOwned::new(session, stream), &log, &gate)
+                            answer(
+                                rustls::StreamOwned::new(session, stream),
+                                &log,
+                                &gate,
+                                &files,
+                            )
                         }
-                        None => answer(stream, &log, &gate),
+                        None => answer(stream, &log, &gate, &files),
                     };
                 });
             }
@@ -325,7 +348,12 @@ impl<S: Read> Wire<S> {
 }
 
 /// Reads one request from `stream`, records it and answers it.
-fn answer<S: Read + Write>(stream: S, log: &Mutex<Vec<Seen>>, gate: &Gate) -> io::Result<()> {
+fn answer<S: Read + Write>(
+    stream: S,
+    log: &Mutex<Vec<Seen>>,
+    gate: &Gate,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> io::Result<()> {
     let mut wire = Wire::new(stream);
     let head = wire.head()?;
     let mut headers = [httparse::EMPTY_HEADER; 64];
@@ -367,7 +395,25 @@ fn answer<S: Read + Write>(stream: S, log: &Mutex<Vec<Seen>>, gate: &Gate) -> io
     let count = |prefix: &str| -> Option<usize> { seen.path.strip_prefix(prefix)?.parse().ok() };
     let ok = "HTTP/1.1 200 OK\r\nX-Upstream: yes\r\nConnection: close\r\n";
 
-    if matches!(seen.path.as_str(), "/pkg/fixture.tgz" | "/pkg/corrupt.tgz") {
+    if let Some(data) = files.get(&seen.path) {
+        let kind = if seen.path.ends_with('/') {
+            "text/html"
+        } else {
+            "application/octet-stream"
+        };
+        write!(
+            stream,
+            "{ok}Content-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
+            data.len()
+        )?;
+        stream.write_all(data)?;
+    } else if matches!(
+        seen.path.as_str(),
+        "/pkg/fixture.tgz" | "/pkg/corrupt.tgz" | "/pkg/paused.tgz"
+    ) {
+        if seen.path == "/pkg/paused.tgz" {
+            gate.wait();
+        }
         let mut bytes = npm_package();
         if seen.path == "/pkg/corrupt.tgz" {
             bytes.extend_from_slice(&[0; 512]);
@@ -407,11 +453,7 @@ fn answer<S: Read + Write>(stream: S, log: &Mutex<Vec<Seen>>, gate: &Gate) -> io
             "{ok}Transfer-Encoding: chunked\r\n\r\n6\r\nfirst\n\r\n"
         )?;
         stream.flush()?;
-        let open = gate.0.lock().unwrap();
-        let _ = gate
-            .1
-            .wait_timeout_while(open, Duration::from_secs(30), |open| !*open)
-            .unwrap();
+        gate.wait();
         stream.write_all(b"7\r\nsecond\n\r\n0\r\n\r\n")?;
     } else {
         let mut text = format!("{} {}", seen.method, seen.path);

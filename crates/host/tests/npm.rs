@@ -3,7 +3,8 @@
 mod common;
 
 use std::fs;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use common::Upstream;
@@ -45,7 +46,7 @@ fn build(registry: &Upstream, resolved: &str) -> Output {
             "node_modules/fixture":{{"version":"1.0.0","resolved":"{resolved}","integrity":"sha512-{integrity}","hasInstallScript":true}}
         }}
     }}"#)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_capos"))
+    let child = Command::new(env!("CARGO_BIN_EXE_capos"))
         .arg("npm-build")
         .arg(&project)
         .arg("--registry")
@@ -54,8 +55,22 @@ fn build(registry: &Upstream, resolved: &str) -> Output {
         .arg(ca)
         .args(["--credential", "bearer@env:NPM_TOKEN", "--timeout", "40"])
         .env("NPM_TOKEN", "local-test-only-token")
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    if resolved.ends_with("/paused.tgz") {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while registry.seen().is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for file in ["package.json", "package-lock.json", "check.sh"] {
+            fs::write(project.join(file), "changed after download began").unwrap();
+        }
+        registry.release();
+    }
+    let output = child.wait_with_output().unwrap();
     assert!(!project.join("generated").exists());
     assert!(!project.join("node_modules").exists());
     assert!(!String::from_utf8_lossy(&output.stderr).contains("local-test-only-token"));
@@ -90,13 +105,12 @@ fn downloads_through_the_granted_registry_then_runs_scripts_offline() {
 fn refuses_redirects_outside_the_prefix_and_ungranted_origins() {
     let registry = Upstream::https();
     let other = Upstream::https();
-    for url in [
-        format!("{}/pkg/redirect", registry.origin),
-        format!("{}/pkg/fixture.tgz", other.origin),
-    ] {
-        let output = build(&registry, &url);
-        assert_download_failed(&output);
-    }
+    let redirect = build(&registry, &format!("{}/pkg/redirect", registry.origin));
+    assert_download_failed(&redirect);
+    let foreign = build(&registry, &format!("{}/pkg/fixture.tgz", other.origin));
+    assert!(!foreign.status.success());
+    let log = String::from_utf8_lossy(&foreign.stderr);
+    assert!(log.contains("outside the granted registry") && !log.contains("exec on executor"));
     assert_eq!(registry.seen(), ["GET /pkg/redirect"]);
     assert!(other.seen().is_empty());
 }
@@ -133,4 +147,19 @@ fn wrong_ca_or_corrupted_tarball_stops_before_the_build_vm() {
         "{output:?}"
     );
     assert!(!registry.seen().is_empty());
+}
+
+#[test]
+#[ignore = "requires guest-rootfs-npm"]
+fn changing_both_manifests_and_sources_during_download_does_not_change_the_build() {
+    let registry = Upstream::https();
+    let output = build(&registry, &format!("{}/pkg/paused.tgz", registry.origin));
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("built-offline"));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .matches("exec on executor")
+            .count(),
+        3
+    );
 }

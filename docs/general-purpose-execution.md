@@ -1,6 +1,6 @@
 # capOS 作為通用執行環境
 
-研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的即時與延後審閱回寫、離線 Cargo 建置、兩階段 npm 建置、單次 `exec` 的結構化結果與資源報告、一次性 VM 環境與程序控制、工作區分支及獨立產物匯出。專案 app 預設離線，可逐一核准受限的 HTTPS 目的地，持久 session 仍是提案。
+研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的即時與延後審閱回寫、離線 Cargo 建置、npm 和 pip 的受限下載與離線建置、單次 `exec` 的結構化結果與資源報告、一次性 VM 環境與程序控制、工作區分支及獨立產物匯出。專案 app 預設離線，可逐一核准受限的 HTTPS 目的地，持久 session 仍是提案。
 
 若要在隔離環境使用 Claude Code，請參考[只開放 Messages 推論](claude-code.md)。可先用 `target/capos claude --check` 進行離線驗證。
 
@@ -110,7 +110,7 @@ target/capos exec --scratch ws=./sample --cpus 1 --ram-mib 512 --timeout 30 \
 
 逾時從 helper 啟動後計算，包含開機、命令執行和打包，不含主機準備輸入或人工審閱。每次開機都重新建立 `HOME=/tmp/home`、`TMPDIR=/tmp/tmp` 和 `CARGO_TARGET_DIR=/tmp/target`，共用上限為 VM 記憶體一半的 tmpfs。
 
-`exec` 和 `npm-build` 的 `--control-mib` 限制每次開機時 helper 建立的單檔大小。Host 約每 20 ms 和 helper 結束後檢查控制目錄與 helper 日誌的合計邏輯大小，超限就停止且不匯出。合計檢查有時間差，無法計入已刪除但仍開啟的檔案。工作區副本、跨階段 npm 快取、呼叫方的輸出檔和既有 Wasm 委派不在此限制內。
+`exec`、`npm-build` 和 `pip-build` 的 `--control-mib` 限制每次開機時 helper 建立的單檔大小。Host 約每 20 ms 和 helper 結束後檢查控制目錄與 helper 日誌的合計邏輯大小，超限就停止且不匯出。合計檢查有時間差，無法計入已刪除但仍開啟的檔案。工作區副本、跨階段依賴暫存區、呼叫方的輸出檔和既有 Wasm 委派不在此限制內。
 
 ### 單次資源報告
 
@@ -143,9 +143,21 @@ target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" target/debug/ca
 
 Linux 可在開發環境中執行 `nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo` 和 `cargo build -p capos`，再用 `CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" sh probes/check-cargo.sh "${CARGO_TARGET_DIR:-target}/debug/capos"` 驗證。一般映像不包含 Cargo。上述測試不會下載 registry 套件，也不會沿用 host 的 Cargo 快取。
 
+### 依賴下載與離線建置
+
+`npm-build` 和 `pip-build` 分成**受限下載、離線使用**兩個權限階段。先凍結一次完整專案，從副本取出清單及鎖檔（須為普通檔案，每份上限 16 MiB）。下載開始後即使主機改了檔案，後續也只使用本次副本。每次呼叫有獨立的私人暫存目錄，不讀寫主機套件快取，不跨次共享依賴。
+
+| 開機 | 可見資料與權限 | 通過條件 |
+| --- | --- | --- |
+| 1. 下載 | 只有清單、鎖檔及空的移交目錄。Host 限制 GET、HEAD 到 `--registry` 指定的單一 HTTPS origin 與路徑前綴，重新導向仍要逐次授權 | 套件工具驗證下載；匯出須完整，封包上限 256 MiB。主機只接收 npm 的 `_cacache` 目錄樹或 pip 的單層 `.whl` 普通檔，不收連結 |
+| 2. 離線驗證 | 清單、鎖檔和剛移交的依賴副本，沒有專案原始碼、網路目的地、代理 CA 或注入的憑證 | 由 npm 或 pip 在全新環境實際離線安裝，缺少必要依賴或驗證失敗時不啟動建置 VM |
+| 3. 離線建置 | 凍結的完整專案與同一批依賴，各用新的暫存掛載；不繼承驗證 VM 的修改或下載 VM 的網路權限 | 重新離線安裝，再執行專案腳本。回傳輸出和退出碼，丟棄建置產物，不寫回主機 |
+
+三次開機各自套用 CPU、記憶體、控制目錄與逾時限制。私有來源可加 `--registry-ca /path/to/ca.pem` 和 `--credential bearer@env:PACKAGE_TOKEN`。主機只在授權範圍內注入憑證；`@file:` 指定的憑證須為專案外、無其他硬連結的普通檔。**建置腳本能讀取整個專案，包括 `.npmrc` 等檔案**，不要在其中放密鑰。下載 VM 能看到清單內容；依賴和輸出都視為不可信資料。
+
 ### npm 受限下載與離線建置
 
-`npm-build` 適用於有 `package.json`、`package-lock.json` 和 `build` 腳本的單一專案。Apple Silicon 可先建置獨立的 Node.js 映像並執行本機 HTTPS registry 測試，再指定專案和信任的 registry。第二個命令會讓下載 VM 向指定 registry 發送請求。
+單一專案須有 `package.json`、`package-lock.json` 和 `build` 腳本。鎖檔版本限 2 或 3；每個套件的 `resolved` 必須落在授予的 HTTPS 前綴內，且有一筆 SHA-256、SHA-384 或 SHA-512 的 `integrity`。不接受另一份 `npm-shrinkwrap.json`、工作區連結、Git 或本地套件。下載與驗證使用 `npm ci --ignore-scripts`，驗證另加 `--offline`。只有建置 VM 執行含安裝腳本的 `npm ci --offline` 和 `npm run build`。
 
 ```sh
 nix develop -c just macos-npm
@@ -153,13 +165,27 @@ target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-npm" target/debug/capo
   npm-build ./sample --registry https://registry.npmjs.org/
 ```
 
-1. **下載 VM** 只掛載兩份清單的副本（各限 16 MiB）和空白的私人快取目錄。執行 `npm ci --ignore-scripts`，關閉 audit 和更新檢查。Host 僅允許指定 HTTPS origin 和路徑前綴下的 GET、HEAD。重新導向後的新請求仍須通過授權。若清單含私密資料，請先確認可交給連網的程式處理。
-2. **移交快取** 時只複製 npm 的 `_cacache`，沿用 host 的匯出檢查和 256 MiB 封包上限。下載失敗或匯出不完整會停止，不啟動建置。快取視為不可信輸入，每次呼叫重新建立。
-3. **建置 VM** 用新的 HOME 和暫存掛載讀取專案與快取。它沒有 registry 授權、代理、代理 CA 或注入的憑證。執行 `npm ci --offline`（含安裝腳本）和 `npm run build`。回傳輸出和退出碼，丟棄 `node_modules` 和建置產物。CPU、記憶體和逾時上限各自套用到兩次開機。
+### pip 受限下載與離線建置
 
-私有 registry 可加 `--registry-ca /path/to/ca.pem` 和 `--credential bearer@env:NPM_TOKEN`。Host 在授權範圍內加入憑證。請將密鑰檔放在專案之外，離線腳本可以讀到整個專案，包括其中的 `.npmrc`。下載 VM 不讀專案 `.npmrc`，也不支援需要其他本機檔案的 workspaces 或多個 registry。兩階段分別讀取清單和專案，請避免執行期間修改來源。
+`pip-build` 讀取 `requirements.lock` 和 `build.sh`。清單與鎖檔合一，所有直接和間接依賴都要列出。每個非空行只接受 `名稱==版本 --hash=sha256:摘要`（ASCII、64 個十六進位字元、每個版本一個 wheel 摘要），不接受註解、選項、其他來源、檔案引用或環境變數。請填入與目標 Linux 架構和 Python 版本相容的 wheel 實際摘要。下面的範例網址須替換成可信的 Simple index，索引與 wheel 檔都必須位於同一個核准前綴內，不能另外使用其他下載網域。
 
-Linux 可在 Nix 開發環境裡用 `nix build .#guest-rootfs-npm --out-link target/guest-rootfs-npm` 建置，再執行 `CAPOS_ROOTFS="$PWD/target/guest-rootfs-npm" cargo test -p capos --test npm -- --ignored --test-threads=1`。一般 `cargo test` 不會啟動這組需額外映像的測試。
+```sh
+nix develop -c just macos-pip
+target/with-vm env CAPOS_ROOTFS="$PWD/target/guest-rootfs-pip" target/debug/capos \
+  pip-build ./sample --registry https://packages.example.org/simple/
+```
+
+`pip download --require-hashes --only-binary=:all: --no-deps` 只下載鎖定的 wheel，不建置原始碼套件。兩次離線安裝都用 `pip install --no-index --find-links=/work/cache --require-hashes --only-binary=:all:`，讓 pip 檢查完整依賴關係，不沿用映像中已安裝的套件。最後在 `/work/project` 執行 `sh build.sh`，`PYTHONPATH` 指向 `/tmp/site`，`PATH` 先找 `/tmp/site/bin`。
+
+Apple Silicon 的 `just macos-npm`、`just macos-pip` 會建置各自映像，使用本機 HTTPS 測試來源，不向公開套件 registry 下載測試依賴。Linux 在 Nix 開發環境執行下列命令。這兩組測試需要額外映像，一般 `cargo test` 預設略過。
+
+```sh
+for kind in npm pip; do
+  nix build ".#guest-rootfs-$kind" --out-link "target/guest-rootfs-$kind" || exit 1
+  CAPOS_ROOTFS="$PWD/target/guest-rootfs-$kind" \
+    cargo test -p capos --test "$kind" -- --ignored --test-threads=1 || exit 1
+done
+```
 
 ### 審閱後回寫
 

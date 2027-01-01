@@ -26,9 +26,10 @@ mod changeset;
 mod claude;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod codex;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+mod dependencies;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod native;
-mod npm;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod profile;
 
@@ -115,8 +116,12 @@ enum Command {
         #[arg(long, default_value = ".")]
         project: PathBuf,
     },
-    /// Fetch locked dependencies from one HTTPS registry, then build in a fresh offline VM.
-    NpmBuild(npm::Options),
+    /// Fetch locked npm packages, check the cache offline, then run the build script offline.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    NpmBuild(dependencies::Options),
+    /// Fetch pinned Python wheels, check the wheelhouse offline, then run build.sh offline.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    PipBuild(dependencies::Options),
     /// Run Claude Code with only Anthropic Messages inference (VM by default).
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     Claude(claude::Options),
@@ -420,7 +425,10 @@ fn real_main() -> Result<ExitCode> {
         | Command::Approve { .. }
         | Command::Activate { .. }
         | Command::Revoke { .. } => bail!("profiles require Linux or Apple Silicon"),
-        Command::NpmBuild(options) => npm::build(options),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::NpmBuild(options) => dependencies::build(options, dependencies::NPM),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::PipBuild(options) => dependencies::build(options, dependencies::PIP),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::Claude(options) => claude::run(cli.config_dir, options),
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
