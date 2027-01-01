@@ -274,7 +274,23 @@ proxy -f "$api/v1/responses"
         "{text}"
     );
     assert!(!text.contains("excluded"), "{text}");
-    assert!(action("discard").status.success());
+    let listed = capos(root.path(), false)
+        .args(["list", "--full"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let full = String::from_utf8(listed.stdout)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(full.starts_with(id), "{full} does not start with {id}");
+    let discard = capos(root.path(), false)
+        .args(["discard", &full])
+        .output()
+        .unwrap();
+    assert!(discard.status.success(), "{discard:?}");
     assert!(!action("diff").status.success());
     assert_eq!(
         fs::read_to_string(project.join("notes")).unwrap(),
