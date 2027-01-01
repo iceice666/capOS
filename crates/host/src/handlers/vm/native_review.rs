@@ -66,9 +66,14 @@ impl Snapshot {
     }
 
     pub fn codex_changes(&self) -> anyhow::Result<Changes> {
+        self.filtered_changes(self)
+    }
+
+    /// Compare a separate private branch with this filtered host snapshot.
+    pub fn filtered_changes(&self, branch: &dyn Workspace) -> anyhow::Result<Changes> {
         use anyhow::ensure;
 
-        let grant = self.mount()?.dir;
+        let grant = branch.mount()?.dir;
         let output = WorkspaceCopy::codex().inspect(&grant, None)?;
         let root = Dir::from_std_file(grant.into());
         let project = Dir::from_std_file(self.host.mount()?.dir.into());

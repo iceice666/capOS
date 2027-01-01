@@ -55,7 +55,6 @@ pub(super) fn copy(grant: &OwnedFd, target: &Path) -> io::Result<()> {
 impl WorkspaceCopy {
     /// Refuse to use a credentials directory itself as the project, including
     /// when reached through a symlink. Call only with a canonical path.
-    #[cfg(any(target_os = "macos", test))]
     pub fn check_codex_root(project: &Path) -> io::Result<()> {
         if project
             .iter()
@@ -84,7 +83,6 @@ impl WorkspaceCopy {
     }
 
     /// Copy an open workspace into a fresh directory without following links.
-    #[cfg(any(target_os = "macos", test))]
     pub fn stage(&self, grant: &OwnedFd, target: &Path) -> io::Result<()> {
         self.walk(grant, Some(target), None)
     }

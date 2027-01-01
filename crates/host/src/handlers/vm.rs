@@ -49,7 +49,6 @@ mod native_review;
 mod pipe;
 mod reviewed;
 mod stage;
-#[cfg(target_os = "macos")]
 pub use stage::WorkspaceCopy;
 mod terminal;
 pub use reviewed::{Snapshot, reviewed_grant, reviewed_workspace};

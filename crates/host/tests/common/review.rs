@@ -14,7 +14,7 @@ pub enum Approval {
     Replaced,
 }
 
-pub fn check(helper: &Path, libkrun: &Path, image: &Path, deferred: bool, approval: Approval) {
+pub fn setup(helper: &Path, libkrun: &Path, image: &Path) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("project");
     let private = tmp.path().join("private");
@@ -48,6 +48,14 @@ arguments = "any"
     )
     .unwrap();
 
+    tmp
+}
+
+pub fn check(helper: &Path, libkrun: &Path, image: &Path, deferred: bool, approval: Approval) {
+    let tmp = setup(helper, libkrun, image);
+    let root = tmp.path().join("project");
+    let private = tmp.path().join("private");
+    let notes = root.join("src/notes");
     let cli = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_capos"));
         cmd.current_dir(&root).arg("--config-dir").arg(&private);

@@ -125,6 +125,10 @@ enum Command {
     /// Run Codex CLI in macOS Seatbelt with only OpenAI Responses inference.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Codex(codex::Options),
+    /// Freeze an approved offline workspace and manage private branches.
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    #[command(subcommand)]
+    Snapshot(profile::snapshot::Action),
     /// List saved change sets in the private directory, newest first.
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     List {
@@ -408,6 +412,8 @@ fn real_main() -> Result<ExitCode> {
         Command::Shell(options) => native::shell::run(cli.config_dir, options),
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         Command::Codex(options) => codex::run(cli.config_dir, options),
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        Command::Snapshot(action) => profile::snapshot::run(cli.config_dir, action),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         Command::List { full } => changeset::list(cli.config_dir, full),
         #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]

@@ -684,3 +684,58 @@ mod shell {
         rejected(launch(&f.root), "stale");
     }
 }
+
+#[test]
+fn snapshot_requires_review_and_cannot_bypass_argument_or_generation_checks() {
+    let f = Fixture::new();
+    f.approve();
+    let create = ["snapshot", "create", "--app", "show"];
+    rejected(
+        f.cli().args(create).output().unwrap(),
+        "review access required",
+    );
+    let policy = f.private.join("catalog.toml");
+    fs::write(
+        &policy,
+        fs::read_to_string(&policy)
+            .unwrap()
+            .replace("access = \"scratch\"", "access = \"review\""),
+    )
+    .unwrap();
+    fs::write(
+        f.root.join("capos.toml"),
+        PROJECT.replace("\"ro\"", "\"review\""),
+    )
+    .unwrap();
+    f.approve();
+    let id = f.ok(&create);
+    let branch = f.ok(&["snapshot", "fork", &id]);
+    rejected(
+        f.cli()
+            .args(["snapshot", "run", &branch, "--", "--forbidden"])
+            .output()
+            .unwrap(),
+        "arguments outside catalog policy",
+    );
+    rejected(
+        f.cli()
+            .args(["snapshot", "drop", "../project"])
+            .output()
+            .unwrap(),
+        "invalid snapshot",
+    );
+    f.ok(&["revoke"]);
+    f.approve();
+    for action in ["restore", "review"] {
+        rejected(
+            f.cli()
+                .args(["snapshot", action, &branch])
+                .output()
+                .unwrap(),
+            "approval changed",
+        );
+    }
+    f.ok(&["snapshot", "drop", &id]);
+    f.ok(&["snapshot", "drop", &branch]);
+    assert!(!f.private.join(format!("snapshot-{id}")).exists());
+}

@@ -401,6 +401,28 @@ capos discard "$full_id"
 
 拒絕或衝突會保留變更集。完成套用後刪除，包括只採納部分檔案的情況，未完整套用時回傳 3。變更集建立滿 24 小時就無法再用 `diff` 或 `apply`，檔案仍占用磁碟。
 
+### 工作區快照與分支
+
+使用已核准且離線的 `review` app。以下假設 `edit` 的入口是 `/bin/sh` 且允許這些參數。`run` 沿用該 app 的映像、入口、參數限制、工作目錄及環境設定，不能另選命令或追加主機掛載。
+
+```sh
+base=$(capos snapshot create --app edit)
+a=$(capos snapshot fork "$base")
+b=$(capos snapshot fork "$base")
+capos snapshot run "$a" -- -ec 'echo first > result'
+capos snapshot run "$b" -- -ec 'echo second > result'
+capos snapshot restore "$a"      # 只重置 a，不回滾主機
+set_id=$(capos snapshot review "$b")
+capos diff "$set_id"           # 仍須 capos apply 並在終端核准才回寫
+capos snapshot drop "$base"     # 停止建立新分支；既有分支仍可還原
+capos snapshot drop "$a"
+capos snapshot drop "$b"        # 最後一個引用釋放後刪除基底
+```
+
+基底只供讀取，分支與每次執行都完整複製（每次輸入最多 100,000 項、2 GiB），存於私人設定目錄。凍結時沿用原生審閱的過濾規則，略過 `.git`、`.gitignore` 規則排除的檔案和 `.env`、`.ssh` 等已知憑證路徑，拒絕硬連結；一般檔案內容仍可能含秘密。核准檔、VM 記憶體、程序和 HOME 不會複製到分支。建立時請避免同時修改來源；逐檔複製不是檔案系統的原子快照。
+
+不同分支可平行執行，同一分支忙碌時拒絕競爭操作。只有成功且完整匯出並重查核准後才替換分支。`review` 比對原始主機指紋，保存累計的可見檔案差異，沿用[延後審查](#延後審查)的 24 小時期限與衝突檢查。不匯出新增連結、類型變更或被排除的內容。撤權或重新核准後，舊快照與分支只能 `drop`，不會自動清除；請保存完整 ID 並明確釋放。已保存的變更集獨立存放，仍受原核准約束。
+
 ### 清理過期變更集
 
 在主機上執行以下指令。範圍涵蓋所選私人目錄內的**所有專案**。若使用自訂目錄，每次都加上同一個 `--config-dir`。

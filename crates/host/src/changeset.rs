@@ -51,6 +51,8 @@ struct Record {
     #[serde(default)]
     codex: bool,
     #[serde(default)]
+    branch: bool,
+    #[serde(default)]
     incomplete: bool,
     #[serde(default)]
     commits: usize,
@@ -117,6 +119,7 @@ impl Record {
 #[derive(Default)]
 pub struct Receipt {
     id: Arc<OnceLock<String>>,
+    branch: bool,
     incomplete: bool,
     commits: usize,
     history: Arc<[u8]>,
@@ -144,6 +147,7 @@ impl Receipt {
     ) -> Arc<dyn Workspace> {
         let baseline = snapshot.fingerprint();
         let receipt = self.id.clone();
+        let branch = self.branch;
         let incomplete = self.incomplete;
         let commits = self.commits;
         let history = self.history.clone();
@@ -153,6 +157,7 @@ impl Receipt {
                     target: target.clone(),
                     approval: approval.clone(),
                     codex,
+                    branch,
                     incomplete,
                     commits,
                     history_bytes: history.len(),
@@ -166,6 +171,31 @@ impl Receipt {
                 .set(id)
                 .map_err(|_| Error::Failed("duplicate export".into()))
         })
+    }
+
+    /// Branches use the filtered input policy but retain the original VM app
+    /// approval (not a native profile) through diff and final confirmation.
+    pub fn save_branch(
+        config: PathBuf,
+        target: PathBuf,
+        snapshot: Snapshot,
+        approval: Approval,
+        branch: &DirWorkspace,
+    ) -> Result<String> {
+        let changes = snapshot.filtered_changes(branch)?;
+        ensure!(!changes.is_empty(), "no file changes on this branch");
+        let receipt = Self {
+            branch: true,
+            ..Self::default()
+        };
+        receipt
+            .attach(config, target, snapshot, Some(approval), false)
+            .export(&changes)?;
+        receipt
+            .id
+            .get()
+            .cloned()
+            .context("missing branch change set")
     }
 
     pub fn report(&self) {
@@ -382,7 +412,7 @@ pub fn run(config: Option<PathBuf>, id: String, action: Action) -> Result<ExitCo
         eprintln!("capos: warning: session failed, saved changes may be incomplete");
     }
     let grant = record.grant(&config)?;
-    let snapshot = if record.codex {
+    let snapshot = if record.codex || record.branch {
         Snapshot::capture_codex(grant, &record.target, None)?
     } else {
         Snapshot::capture(grant, &record.target)?
@@ -500,6 +530,7 @@ mod tests {
         fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
         let record = Record {
             codex: false,
+            branch: false,
             incomplete: false,
             commits: 0,
             history_bytes: 0,

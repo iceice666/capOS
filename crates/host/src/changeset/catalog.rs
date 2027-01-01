@@ -194,6 +194,7 @@ mod tests {
             target: root.to_owned(),
             approval: None,
             codex: true,
+            branch: false,
             incomplete: false,
             commits: 0,
             history_bytes: 0,

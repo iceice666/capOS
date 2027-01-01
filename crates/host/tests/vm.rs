@@ -2201,3 +2201,124 @@ fn metered_execution_distinguishes_control_limit_timeout_and_success() {
         assert!(!project.join("unwanted").exists());
     }
 }
+
+#[test]
+fn snapshot_branches_isolate_edits_and_revalidate_review_and_cleanup() {
+    use std::fs;
+    let Some(vm) = vm_config() else { return };
+    let tmp = review::setup(&vm.helper, &vm.libkrun, &vm.rootfs);
+    let project = tmp.path().join("project");
+    let private = tmp.path().join("private");
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_capos"))
+            .current_dir(&project)
+            .arg("--config-dir")
+            .arg(&private)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = run(args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let notes = project.join("src/notes");
+    fs::write(project.join("src/delete"), "old").unwrap();
+    fs::write(project.join("src/.env"), "secret").unwrap();
+    let plan = ok(&["plan", "--full"]);
+    let approve = || {
+        ok(&[
+            "approve",
+            "--fingerprint",
+            plan.split_whitespace().last().unwrap(),
+        ])
+    };
+    approve();
+    let id = ok(&["snapshot", "create", "--app", "edit"]);
+    fs::write(&notes, "host edit\n").unwrap();
+    let a = ok(&["snapshot", "fork", &id]);
+    let b = ok(&["snapshot", "fork", &id]);
+    for (branch, value) in [(&a, "one"), (&b, "two")] {
+        let cmd = format!(
+            "test ! -e .env; cat notes; rm delete; echo {value} > notes; echo {value} > added"
+        );
+        assert_eq!(ok(&["snapshot", "run", branch, "--", "-ec", &cmd]), "host");
+    }
+    assert!(
+        !run(&[
+            "snapshot",
+            "run",
+            &b,
+            "--",
+            "-c",
+            "echo bad > notes; exit 1"
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(
+        ok(&[
+            "snapshot",
+            "run",
+            &a,
+            "--",
+            "-ec",
+            "test ! -f delete; cat notes added"
+        ]),
+        "one\none"
+    );
+    ok(&["snapshot", "restore", &a]);
+    assert_eq!(
+        ok(&[
+            "snapshot",
+            "run",
+            &a,
+            "--",
+            "-ec",
+            "test ! -f added; cat notes delete"
+        ]),
+        "host\nold"
+    );
+    ok(&["snapshot", "drop", &a]);
+    assert_eq!(
+        ok(&[
+            "snapshot",
+            "run",
+            &b,
+            "--",
+            "-ec",
+            "test ! -f delete; cat notes added"
+        ]),
+        "two\ntwo"
+    );
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "host edit\n");
+    assert!(String::from_utf8_lossy(&run(&["snapshot", "review", &b]).stderr).contains("conflict"));
+    fs::write(&notes, "host\n").unwrap();
+    let set = ok(&["snapshot", "review", &b]);
+    let diff = ok(&["diff", &set]);
+    assert!(
+        diff.contains("+two") && diff.contains("delete") && diff.contains("added"),
+        "{diff}"
+    );
+    fs::write(&notes, "changed again").unwrap();
+    assert!(String::from_utf8_lossy(&run(&["apply", &set]).stderr).contains("conflict"));
+    ok(&["revoke"]);
+    assert!(!run(&["snapshot", "fork", &id]).status.success());
+    approve();
+    assert!(!run(&["snapshot", "fork", &id]).status.success());
+    assert!(
+        !run(&["snapshot", "run", &b, "--", "-c", "true"])
+            .status
+            .success()
+    );
+    assert!(String::from_utf8_lossy(&run(&["diff", &set]).stderr).contains("approval changed"));
+    ok(&["snapshot", "drop", &id]);
+    assert!(private.join(format!("snapshot-{id}/base")).is_dir());
+    let last = run(&["snapshot", "drop", &b]);
+    assert!(
+        last.status.success() && String::from_utf8_lossy(&last.stderr).contains("snapshot removed")
+    );
+    assert!(!private.join(format!("snapshot-{id}")).exists());
+    assert_eq!(fs::read_to_string(notes).unwrap(), "changed again");
+}

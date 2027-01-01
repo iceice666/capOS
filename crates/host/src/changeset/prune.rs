@@ -153,6 +153,7 @@ mod tests {
             target: "/moved".into(),
             approval: None,
             codex: false,
+            branch: false,
             incomplete: false,
             commits: 0,
             history_bytes: 0,

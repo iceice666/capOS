@@ -24,6 +24,7 @@ use super::{Limits, execute_vm};
 mod agents;
 mod cache;
 mod plan;
+pub(crate) mod snapshot;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use agents::{ClaudeProfile, CodexProfile, ShellProfile};
 
@@ -834,17 +835,7 @@ impl Profile {
         } else {
             None
         };
-        let (helper, libkrun) = self.runtime.context("missing VM runtime")?;
-        let vm = VmExecutor::new(VmConfig {
-            helper,
-            libkrun,
-            rootfs: tool.rootfs,
-            cpus: limits.cpus.unwrap_or(2),
-            ram_mib: limits.ram_mib.unwrap_or(4096),
-            timeout: Duration::from_secs(limits.timeout.unwrap_or(600)),
-        })
-        .export_on_success()
-        .with_control_limit(limits.control_mib);
+        let vm = profile_vm(self.runtime, tool.rootfs, limits)?;
         let result = execute_vm(&vm, &argv, grants)?;
         receipt.report();
         if result == ExitCode::SUCCESS
@@ -855,6 +846,25 @@ impl Profile {
         }
         Ok(result)
     }
+}
+
+fn profile_vm(
+    runtime: Option<(PathBuf, PathBuf)>,
+    rootfs: PathBuf,
+    limits: Limits,
+) -> Result<VmExecutor> {
+    let (helper, libkrun) = runtime.context("missing VM runtime")?;
+    let vm = VmExecutor::new(VmConfig {
+        helper,
+        libkrun,
+        rootfs,
+        cpus: limits.cpus.unwrap_or(2),
+        ram_mib: limits.ram_mib.unwrap_or(4096),
+        timeout: Duration::from_secs(limits.timeout.unwrap_or(600)),
+    })
+    .export_on_success()
+    .with_control_limit(limits.control_mib);
+    Ok(vm)
 }
 
 // Only host-generated argument counts enter Bash arithmetic. All user values
