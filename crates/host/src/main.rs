@@ -8,12 +8,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use wasmtime::Engine;
 use wasmtime::component::Component;
 
+use capos::exec_result::ExecOutcome;
 use capos::handlers::credential::{Credential, Credentialed, Secret};
 use capos::handlers::exec::FakeExecutor;
 use capos::handlers::fs::{DirWorkspace, ReadOnly, Unreviewed};
 use capos::handlers::hold::{Approver, AskOnTerminal, Decision, Held, Outbox, Pending};
 use capos::handlers::net::{HttpDestination, Scope};
-use capos::handlers::{Handler, HandlerSet};
+use capos::handlers::{Captured, ExecResult, Handler, HandlerSet, Outcome};
 use capos::manifest::Manifest;
 use capos::runtime;
 
@@ -199,6 +200,10 @@ enum Command {
         defer: bool,
         #[command(flatten)]
         streams: Streams,
+        /// Write one versioned JSON result to PATH. Direct non-interactive
+        /// exec only; PATH must be outside every granted workspace.
+        #[arg(long, value_name = "PATH")]
+        result: Option<PathBuf>,
         /// Command and arguments inside the guest.
         #[arg(last = true, required_unless_present = "app", value_name = "COMMAND")]
         argv: Vec<String>,
@@ -448,8 +453,24 @@ fn real_main() -> Result<ExitCode> {
             limits,
             review,
             defer,
+            result,
             argv,
         } => {
+            if let Some(result) = result {
+                return exec_with_result(
+                    cli.config_dir.clone(),
+                    result,
+                    app,
+                    profile,
+                    workspaces,
+                    scratch,
+                    streams,
+                    limits,
+                    review,
+                    defer,
+                    argv,
+                );
+            }
             if let Some(name) = app {
                 #[cfg(any(
                     target_os = "linux",
@@ -656,14 +677,42 @@ fn execute_vm(
 ) -> Result<ExitCode> {
     let mut audit = Vec::new();
     let result = runtime::execute(executor, argv, grants, &mut audit);
+    match finish_exec(result, audit)? {
+        ExecEnding::Finished {
+            exit_code,
+            export_incomplete,
+        } => Ok(ExitCode::from(if export_incomplete {
+            3
+        } else {
+            exit_code
+        })),
+        ExecEnding::Failed(error) => Err(anyhow::Error::new(error)),
+    }
+}
+
+enum ExecEnding {
+    Finished {
+        exit_code: u8,
+        export_incomplete: bool,
+    },
+    Failed(capos::handlers::Error),
+}
+
+fn finish_exec(
+    result: Outcome<ExecResult<Captured>>,
+    audit: Vec<runtime::AuditEntry>,
+) -> Result<ExecEnding> {
+    use std::io::Write;
     for entry in audit {
         writeln!(std::io::stderr().lock(), "{}", vm_audit_line(&entry))?;
     }
-    let result = result?;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return Ok(ExecEnding::Failed(error)),
+    };
     for refusal in &result.refused {
         eprintln!("not kept: {}", capos::handlers::review::shown_name(refusal));
     }
-    use std::io::Write;
     std::io::stdout().lock().write_all(&result.stdout.bytes)?;
     std::io::stderr().lock().write_all(&result.stderr.bytes)?;
     for (name, output) in [("stdout", &result.stdout), ("stderr", &result.stderr)] {
@@ -671,12 +720,311 @@ fn execute_vm(
             eprintln!("capos: {name} truncated at {} bytes", output.bytes.len());
         }
     }
-    let code = u8::try_from(result.exit_code).context("invalid guest exit code")?;
-    if code == 0 && !result.refused.is_empty() {
+    let exit_code = u8::try_from(result.exit_code).context("invalid guest exit code")?;
+    let export_incomplete = exit_code == 0 && !result.refused.is_empty();
+    if export_incomplete {
         eprintln!("guest exit 0, export incomplete");
-        return Ok(ExitCode::from(3));
     }
-    Ok(ExitCode::from(code))
+    Ok(ExecEnding::Finished {
+        exit_code,
+        export_incomplete,
+    })
+}
+
+struct PreparedExec {
+    executor: Arc<dyn capos::handlers::Executor>,
+    argv: Vec<String>,
+    grants: HandlerSet,
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    receipt: changeset::Receipt,
+}
+
+enum LaunchFailure {
+    Denied(anyhow::Error),
+    Environment(anyhow::Error),
+}
+
+struct ResultChannel {
+    file: std::fs::File,
+}
+
+impl ResultChannel {
+    fn open(path: &Path, workspaces: &[PathBuf]) -> Result<Self> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| anyhow!("--result needs a file path"))?;
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let parent = parent
+            .canonicalize()
+            .with_context(|| format!("cannot resolve --result directory {}", parent.display()))?;
+        let resolved = parent.join(name);
+        match resolved.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("--result must not be a symbolic link")
+            }
+            Ok(meta) if !meta.is_file() => {
+                bail!("--result must name a regular file")
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot inspect result path {}", resolved.display()));
+            }
+        }
+        for workspace in workspaces {
+            if resolved.starts_with(workspace) {
+                bail!("--result must be outside workspace {}", workspace.display());
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options
+            .open(&resolved)
+            .with_context(|| format!("cannot open result file {}", resolved.display()))?;
+        Ok(Self { file })
+    }
+
+    fn write(&mut self, outcome: &ExecOutcome) -> Result<()> {
+        use std::io::Write;
+        self.file.write_all(outcome.to_json().as_bytes())?;
+        self.file.flush()?;
+        Ok(())
+    }
+}
+
+fn granted_paths(workspaces: &[String], scratch: &[String], review: Option<&str>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for spec in workspaces
+        .iter()
+        .map(String::as_str)
+        .chain(scratch.iter().map(String::as_str))
+        .chain(review)
+    {
+        if let Some((_, path)) = spec.split_once('=')
+            && let Ok(path) = Path::new(path).canonicalize()
+        {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn elapsed_ms(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_with_result(
+    config_dir: Option<PathBuf>,
+    result_path: PathBuf,
+    app: Option<String>,
+    profile: Option<String>,
+    workspaces: Vec<String>,
+    scratch: Vec<String>,
+    streams: Streams,
+    limits: Limits,
+    review: Option<String>,
+    defer: bool,
+    argv: Vec<String>,
+) -> Result<ExitCode> {
+    use std::time::Instant;
+    let started = Instant::now();
+    let workspace_paths = granted_paths(&workspaces, &scratch, review.as_deref());
+    let mut channel = ResultChannel::open(&result_path, &workspace_paths)?;
+    let prepared = match prepare_result_exec(
+        config_dir,
+        app,
+        profile,
+        &workspaces,
+        &scratch,
+        streams,
+        limits,
+        review,
+        defer,
+        &argv,
+    ) {
+        Ok(prepared) => prepared,
+        Err(failure) => {
+            let duration_ms = elapsed_ms(started);
+            let (outcome, error) = match failure {
+                LaunchFailure::Denied(error) => (ExecOutcome::denied(duration_ms), error),
+                LaunchFailure::Environment(error) => {
+                    (ExecOutcome::environment_error(duration_ms), error)
+                }
+            };
+            return match channel.write(&outcome) {
+                Ok(()) => Err(error),
+                Err(write) => Err(anyhow!("{error:#}; cannot write result: {write:#}")),
+            };
+        }
+    };
+    let mut audit = Vec::new();
+    let result = runtime::execute(
+        prepared.executor.as_ref(),
+        &prepared.argv,
+        prepared.grants,
+        &mut audit,
+    );
+    let ending = finish_exec(result, audit);
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    prepared.receipt.report();
+    match ending {
+        Ok(ExecEnding::Finished {
+            exit_code,
+            export_incomplete,
+        }) => {
+            let duration_ms = elapsed_ms(started);
+            let outcome = if export_incomplete {
+                ExecOutcome::export_incomplete(duration_ms)
+            } else {
+                ExecOutcome::completed(i32::from(exit_code), duration_ms)
+            };
+            channel.write(&outcome)?;
+            Ok(ExitCode::from(if export_incomplete {
+                3
+            } else {
+                exit_code
+            }))
+        }
+        Ok(ExecEnding::Failed(error)) => {
+            let duration_ms = elapsed_ms(started);
+            let outcome = match &error {
+                capos::handlers::Error::Denied(_)
+                | capos::handlers::Error::NotFound(_)
+                | capos::handlers::Error::Rejected(_) => ExecOutcome::denied(duration_ms),
+                capos::handlers::Error::TimedOut(_) => ExecOutcome::timed_out(duration_ms),
+                capos::handlers::Error::Failed(_) => ExecOutcome::environment_error(duration_ms),
+            };
+            match channel.write(&outcome) {
+                Ok(()) => Err(anyhow::Error::new(error)),
+                Err(write) => Err(anyhow!("{error:#}; cannot write result: {write:#}")),
+            }
+        }
+        Err(error) => {
+            let _ = channel.write(&ExecOutcome::environment_error(elapsed_ms(started)));
+            Err(error)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_result_exec(
+    config_dir: Option<PathBuf>,
+    app: Option<String>,
+    profile: Option<String>,
+    workspaces: &[String],
+    scratch: &[String],
+    streams: Streams,
+    limits: Limits,
+    review: Option<String>,
+    defer: bool,
+    argv: &[String],
+) -> std::result::Result<PreparedExec, LaunchFailure> {
+    if app.is_some() || profile.is_some() {
+        return Err(LaunchFailure::Denied(anyhow!(
+            "--result is only supported for direct capos exec"
+        )));
+    }
+    if streams.tty {
+        return Err(LaunchFailure::Denied(anyhow!(
+            "--result cannot be used with --tty"
+        )));
+    }
+    if review.is_some() && !defer {
+        return Err(LaunchFailure::Denied(anyhow!(
+            "--result with --review requires --defer"
+        )));
+    }
+    let mut grants = HandlerSet::new();
+    let inputs = workspaces
+        .iter()
+        .map(|spec| (spec, false))
+        .chain(scratch.iter().map(|spec| (spec, true)));
+    for (spec, disposable) in inputs {
+        let usage = if disposable {
+            "--scratch NAME=PATH"
+        } else {
+            "--workspace NAME=PATH"
+        };
+        let (name, path) = split_grant(spec, usage).map_err(LaunchFailure::Denied)?;
+        let dir = Arc::new(
+            DirWorkspace::open(Path::new(path))
+                .with_context(|| format!("cannot open workspace {path}"))
+                .map_err(LaunchFailure::Denied)?,
+        );
+        let workspace = if disposable {
+            ReadOnly::scratch(dir)
+        } else {
+            ReadOnly::wrap(dir)
+        };
+        grants.push((name.to_owned(), Handler::Workspace(workspace)));
+    }
+    if defer && review.is_none() {
+        return Err(LaunchFailure::Denied(anyhow!(
+            "--defer requires --review or a review app"
+        )));
+    }
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    let mut receipt = changeset::Receipt::default();
+    if let Some(spec) = review {
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let (name, path) =
+                split_grant(&spec, "--review NAME=PATH").map_err(LaunchFailure::Denied)?;
+            let workspace = (|| -> Result<Arc<dyn capos::handlers::Workspace>> {
+                let path = Path::new(path).canonicalize()?;
+                let config = profile::config_path(config_dir, &path)?;
+                let host = DirWorkspace::open(&path)?;
+                receipt.capture(config, path, host, None)
+            })()
+            .map_err(LaunchFailure::Denied)?;
+            grants.push((name.to_owned(), Handler::Workspace(workspace)));
+        }
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+        {
+            let _ = spec;
+            return Err(LaunchFailure::Denied(anyhow!(
+                "cannot review without microVM support"
+            )));
+        }
+    }
+    if streams.pipe {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            return Err(LaunchFailure::Denied(anyhow!(
+                "--pipe requires redirected stdin (use </dev/null for no input)"
+            )));
+        }
+    }
+    let executor = vm_executor(Some(limits), streams).map_err(LaunchFailure::Environment)?;
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    let prepared = PreparedExec {
+        executor,
+        argv: argv.to_vec(),
+        grants,
+        receipt,
+    };
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+    let prepared = PreparedExec {
+        executor,
+        argv: argv.to_vec(),
+        grants,
+    };
+    Ok(prepared)
 }
 
 fn read(path: &Path) -> Result<String> {

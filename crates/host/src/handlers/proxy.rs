@@ -419,7 +419,7 @@ impl Service {
             let status = match error {
                 Error::Denied(_) | Error::Rejected(_) => 403,
                 Error::NotFound(_) => 404,
-                Error::Failed(_) => 502,
+                Error::Failed(_) | Error::TimedOut(_) => 502,
             };
             plain_text(status, &error.to_string())
         });

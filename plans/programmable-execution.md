@@ -10,9 +10,11 @@
 
 建議由呼叫端提供獨立的結果通道，只由主機寫入一份有版本的 JSON。至少包含結果類別、命令退出碼（若已知）、穩定的錯誤代碼及耗時。區分命令已結束、主機拒絕、逾時與執行環境故障。文字診斷不作為程式判斷依據。先定義 CLI 本身的退出狀態與結果缺失時的處理，再定欄位名稱。
 
-- [ ] 用同一支腳本測試成功、命令退出 1、命令自行退出 124、真正逾時、拒絕啟動與 helper 異常。未取得退出碼時不得填成 0。
-- [ ] 程式在兩條輸出流寫入假成功 JSON、非 UTF-8 及大量資料，不能覆蓋主機結果。結果截斷、缺失或版本不相容時，範例呼叫端不得判為成功。
-- [ ] 保留未選用新介面時的 CLI 行為。以固定範例測試序列化與相容性，另以實機驗證退出狀態和輸出順序。
+- [x] 用同一支腳本測試成功、命令退出 1、命令自行退出 124、真正逾時、拒絕啟動與 helper 異常。未取得退出碼時不得填成 0。
+- [x] 程式在兩條輸出流寫入假成功 JSON、非 UTF-8 及大量資料，不能覆蓋主機結果。結果截斷、缺失或版本不相容時，範例呼叫端不得判為成功。
+- [x] 保留未選用新介面時的 CLI 行為。以固定範例測試序列化與相容性，另以實機驗證退出狀態和輸出順序。
+
+首版在 `capos exec --result PATH` 提供直接 `exec` 的單次非互動結果，欄位、退出狀態與缺失處理見[通用執行環境](../docs/general-purpose-execution.md#結構化結果)，範例呼叫端為 [probes/exec-result.py](../probes/exec-result.py)。`--app`、`--tty` 與需要終端互動的 `--review` 不在首版內，會以結構化的 `denied` 拒絕。
 
 ## M6　環境生命週期
 
@@ -38,3 +40,16 @@
 
 - [ ] 每項數字附單位、計量範圍與缺測表示。取樣峰值不得標為硬上限；未支援的必要配額在啟動前拒絕。
 - [ ] 逐項測試接近及超過限制，檢查 M5 能指出觸發原因，且中止後不留下程序或不完整的匯出。
+
+## M5 開發驗證紀錄
+
+2027-01-01，Apple Silicon macOS 26.7.2 arm64，Rust 1.101.0。真實 microVM 使用 `target/with-vm` 的 libkrun 與標準 rootfs。
+
+| 檢查 | 結果 |
+| --- | --- |
+| `just check` | 格式、工作區與 Wasm guest Clippy 通過 |
+| `cargo test -p capos --lib exec_result` | 3 通過：固定 JSON 範例序列化與版本／欄位相容性 |
+| `cargo test -p capos --test exec_result` | 8 通過（不開 VM）：拒絕啟動、缺少 VM 設定、helper 故障、結果路徑限制，以及範例呼叫端拒絕缺失／截斷／版本不符 |
+| `target/with-vm env CAPOS_REQUIRE_VM=1 cargo test --locked --no-fail-fast -- --test-threads=1` | 307 通過、0 失敗、28 略過（皆為需額外 CLI、Nix bundle 或 npm 映像的既有選用測試）。其中 `vm` 45 通過（含 4 項 M5 實機測試）、`exec_result` 8 通過 |
+
+M5 實機案例涵蓋同一支 `probes/exec-result.py` 的成功、命令退出 1、命令自行退出 124、真正逾時、拒絕啟動與 helper 異常；兩條輸出流寫入假成功 JSON、非 UTF-8 與超過 4 MiB 的資料不影響結果；未使用 `--result` 與使用時的退出碼、stdout 與 stderr 位元組及順序相同。Linux KVM 尚未實測；`exec_result` 已加入 `probes/check-linux-vm.sh` 的無 VM 組，`vm` 的 M5 實機測試會隨 Linux 驗收執行。

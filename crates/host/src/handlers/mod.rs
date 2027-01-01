@@ -44,6 +44,10 @@ pub enum Error {
     Rejected(String),
     /// The effect was allowed, but failed.
     Failed(String),
+    /// The host stopped the effect at its time limit. It displays and crosses
+    /// the Wasm boundary like [`Error::Failed`]; callers that can report a
+    /// structured outcome use the variant to tell a deadline from a fault.
+    TimedOut(String),
 }
 
 impl fmt::Display for Error {
@@ -52,7 +56,7 @@ impl fmt::Display for Error {
             Error::Denied(why) => write!(f, "denied: {why}"),
             Error::NotFound(what) => write!(f, "not found: {what}"),
             Error::Rejected(why) => write!(f, "rejected: {why}"),
-            Error::Failed(why) => write!(f, "failed: {why}"),
+            Error::Failed(why) | Error::TimedOut(why) => write!(f, "failed: {why}"),
         }
     }
 }

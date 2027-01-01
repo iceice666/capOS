@@ -476,25 +476,32 @@ fn stop_helper(
     timeout: Duration,
 ) -> Error {
     let deadline = Instant::now() + Duration::from_millis(250);
-    let timed_out = failure.is_none();
+    let timed_out = matches!(&failure, None | Some(Error::TimedOut(_)));
     let mut reason = match failure {
-        Some(Error::Failed(message)) => message,
+        Some(Error::Failed(message)) | Some(Error::TimedOut(message)) => message,
         Some(error) => error.to_string(),
         None => format!("microVM: timed out after {} seconds", timeout.as_secs_f64()),
     };
     if let Err(e) = &kill {
         reason.push_str(&format!("; cannot kill helper {}: {e}", child.id()));
     }
+    let finish = |message: String| {
+        if timed_out {
+            Error::TimedOut(message)
+        } else {
+            Error::Failed(message)
+        }
+    };
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if kill.is_ok() && status.signal() == Some(libc::SIGKILL) && timed_out {
-                    return Error::Failed(format!(
+                    return finish(format!(
                         "microVM: killed after {} seconds",
                         timeout.as_secs_f64()
                     ));
                 }
-                return Error::Failed(format!("{reason}; helper {status}"));
+                return finish(format!("{reason}; helper {status}"));
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
             Ok(None) => break,
@@ -520,7 +527,7 @@ fn stop_helper(
         Ok(_) => "cleanup deferred".into(),
         Err(e) => format!("cannot start reaper, scratch retained: {e}"),
     };
-    Error::Failed(format!(
+    finish(format!(
         "{reason}; helper {pid} exit unconfirmed, {cleanup}. If the host exits first, remove {retained:?} only after the helper exits"
     ))
 }

@@ -1,6 +1,6 @@
 # capOS 作為通用執行環境
 
-研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的即時與延後審閱回寫、離線 Cargo 建置和兩階段 npm 建置。專案 app 預設離線，可逐一核准受限的 HTTPS 目的地，持久 session 仍是提案。
+研究提案 · 2026-12-30 · 已實作離線 `exec`、管線、互動式終端、暫存工作區、單一工作區的即時與延後審閱回寫、離線 Cargo 建置、兩階段 npm 建置和單次 `exec` 的結構化結果通道。專案 app 預設離線，可逐一核准受限的 HTTPS 目的地，持久 session 仍是提案。
 
 若要在隔離環境使用 Claude Code，請參考[只開放 Messages 推論](claude-code.md)。可先用 `target/capos claude --check` 進行離線驗證。
 
@@ -55,6 +55,42 @@ target/capos exec --pipe -- head -c 5242880 /dev/zero </dev/null | wc -c
 `--pipe` 將標準輸入交給命令，分開即時轉送 stdout 和 stderr 的位元組。第二個例子應輸出 5242880。使用管線或檔案提供 stdin，不需輸入時使用 `</dev/null`。這個模式不提供終端模擬，不與 `--review` 共用。可搭配唯讀和 scratch 工作區。程式的原始輸出可能含終端控制字元，處理不可信輸出時請將 stdout 和 stderr 導向檔案。stderr 仍含 host 的執行紀錄。
 
 管線模式的 `/ctl` 唯讀，guest 經由四個明確映射的 vsock 連接埠分別傳送 stdin、stdout、stderr 和退出碼。host 只在兩條輸出管線都結束後接受完成狀態。資料不經過一般的輸出暫存檔，也沒有 4 MiB 讀回上限。若下游提前關閉造成寫入失敗，host 會停止 helper。若呼叫方保持 stdin 開啟，等待 EOF 的程式仍受 `--timeout` 限制。
+
+### 結構化結果
+
+```sh
+target/capos exec --result /tmp/capos-result.json --timeout 30 \
+  -- sh -ec 'exit 7'
+printf 'CLI exit: %s\n' "$?"
+cat /tmp/capos-result.json
+```
+
+`--result PATH` 讓主機把單次、非互動直接 `exec` 的結果寫入獨立檔案，不與 stdout 或 stderr 混合。程式在兩條輸出流寫出的任何位元組，包括偽造的 JSON、非 UTF-8 或大量資料，都不會進入這個檔案。`PATH` 必須位於所有授予的工作區之外，不能是目錄、符號連結或其他非一般檔案；主機在執行開始前建立或截斷檔案，結束後只由主機寫入一份 JSON。請每次使用新路徑，並把缺失、空白、截斷、非 UTF-8、版本不符或欄位矛盾的檔案都視為失敗，不要因 CLI 退出 0 就當成成功。
+
+```json
+{"version":1,"outcome":"completed","exit_code":0,"error_code":null,"duration_ms":812}
+```
+
+| 欄位 | 內容 |
+| --- | --- |
+| `version` | 固定為 `1`。其他版本不相容，呼叫端必須視為失敗。 |
+| `outcome` | `completed` 表示命令已結束且退出碼已知；`denied` 表示主機拒絕啟動；`timed_out` 表示 `--timeout` 到期；`environment_error` 表示執行環境或 helper 故障，未取得命令結果。 |
+| `exit_code` | 命令的退出碼（0–255）。命令未結束或未取得退出碼時為 `null`，不以 0 佔位。命令自行呼叫 `exit 124` 時是 `completed`、`exit_code: 124`；真正逾時則是 `timed_out`、`exit_code: null`。 |
+| `error_code` | 成功完成時為 `null`；其他情況為穩定的字串 `denied`、`timeout`、`environment_failed` 或 `export_incomplete`。`export_incomplete` 配搭 `completed` 與 `exit_code: 0`，代表命令成功但匯出未完整保留，CLI 仍回傳 3。 |
+| `duration_ms` | 主機單調計時量得的毫秒數，含啟動與執行；供觀察，不保證固定精度。 |
+
+CLI 本身的退出狀態維持既有規則：命令完成時回傳命令的退出碼；命令退出 0 但匯出不完整時回傳 3；主機拒絕、逾時、環境故障、參數錯誤或結果檔無法寫入時回傳 2。結果檔無法寫入時，CLI 以 2 失敗，即使命令本身成功；檔案可能缺失、空白或截斷，呼叫端不得判為成功。未指定 `--result` 時，CLI 的退出狀態、stdout 與 stderr 位元組及主機紀錄順序都不變。
+
+`--result` 目前支援直接 `exec` 的單次非互動模式，包括預設讀回、`--pipe`、`--workspace`、`--scratch` 與 `--review ... --defer` 的延後審閱。`--app`、`--tty` 與需要終端互動的 `--review` 會以 `denied` 拒絕。文字診斷仍只供人閱讀；程式判斷請使用結果檔。
+
+[probes/exec-result.py](../probes/exec-result.py) 是只依結果檔判斷成敗的範例呼叫端。它會拒絕缺失、截斷、欄位矛盾或版本不符的結果，並以 2 表示失敗。包裝模式會自行建立暫存結果檔；設定 `CAPOS_EXEC_RESULT` 可保留檔案供後續檢查。
+
+```sh
+python3 probes/exec-result.py target/debug/capos --timeout 30 -- sh -c 'exit 1'
+# 已有結果檔時可單獨驗證；第二個參數是 CLI 的退出狀態。
+# 驗證成功會回傳對應的退出碼（此例為 7）
+python3 probes/exec-result.py --validate /tmp/capos-result.json 7
+```
 
 ### 暫存工作區和資源限制
 

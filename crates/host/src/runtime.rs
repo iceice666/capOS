@@ -295,7 +295,7 @@ fn convert(error: handlers::Error) -> caps::Error {
         handlers::Error::Denied(why) => caps::Error::Denied(why),
         handlers::Error::NotFound(what) => caps::Error::NotFound(what),
         handlers::Error::Rejected(why) => caps::Error::Rejected(why),
-        handlers::Error::Failed(why) => caps::Error::Failed(why),
+        handlers::Error::Failed(why) | handlers::Error::TimedOut(why) => caps::Error::Failed(why),
     }
 }
 

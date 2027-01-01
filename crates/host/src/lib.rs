@@ -5,6 +5,7 @@
 //! when it starts. An effect the program holds no handler for cannot happen,
 //! because the component has no other way to reach the host.
 
+pub mod exec_result;
 pub mod handlers;
 pub mod manifest;
 pub mod runtime;

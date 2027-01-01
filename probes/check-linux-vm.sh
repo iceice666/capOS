@@ -42,6 +42,8 @@ echo '=== Pre-boot refusals (no VM) ==='
 run_suite vm --exact "${preboot[@]}"
 echo '=== Profile policy and simulated helpers (no VM) ==='
 run_suite profile
+echo '=== Structured exec results (no VM) ==='
+run_suite exec_result
 
 # A missing prerequisite permits an ordinary skip. A broken image never does.
 probe=(cargo test --locked -p capos --test vm -- --exact a_command_runs_and_its_output_and_exit_code_come_back --nocapture)

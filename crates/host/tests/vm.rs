@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use capos::exec_result::{ErrorCode, ExecOutcome, Outcome as ResultOutcome};
 use capos::handlers::credential::{Credential, Credentialed, Secret};
 use capos::handlers::fs::{DirWorkspace, ReadOnly, Unreviewed};
 use capos::handlers::hold::{Decision, Held, Outbox, Pending};
@@ -287,7 +288,7 @@ fn a_command_that_runs_too_long_is_killed() {
     };
     let outcome = shell(&executor, "sleep 120", Vec::new());
     assert!(
-        matches!(&outcome, Err(Error::Failed(why)) if why.contains("killed")),
+        matches!(&outcome, Err(Error::TimedOut(why)) if why.contains("killed")),
         "{outcome:?}"
     );
 }
@@ -723,7 +724,7 @@ fn what_a_vm_writes_is_not_in_the_workspace_while_it_runs() {
         "cd /work/ws; echo changed > notes.txt; echo x > made.txt; rm -rf sub; sync; sleep 120",
         grant("ws", dir(&inside)),
     );
-    assert!(matches!(outcome, Err(Error::Failed(_))), "{outcome:?}");
+    assert!(matches!(outcome, Err(Error::TimedOut(_))), "{outcome:?}");
     assert_eq!(
         std::fs::read_to_string(inside.join("notes.txt")).unwrap(),
         "hello\n"
@@ -1314,6 +1315,286 @@ fn pipe_stops_if_the_downstream_reader_disconnects() {
         String::from_utf8_lossy(&output.stderr).contains("Broken pipe"),
         "{output:?}"
     );
+}
+
+fn sample_caller() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../probes/exec-result.py")
+}
+
+#[test]
+fn structured_result_script_distinguishes_all_outcomes() {
+    let Some(_) = vm_config() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let script = sample_caller();
+    let run = |name: &str, args: &[&str], envs: &[(&str, &str)]| {
+        let result = temp.path().join(format!("{name}.json"));
+        let mut command = std::process::Command::new("python3");
+        command
+            .arg(&script)
+            .arg(env!("CARGO_BIN_EXE_capos"))
+            .args(args)
+            .env("CAPOS_EXEC_RESULT", &result);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let output = command.output().unwrap();
+        let outcome = ExecOutcome::parse(&std::fs::read(&result).unwrap()).unwrap();
+        (output, outcome)
+    };
+
+    let (output, outcome) = run(
+        "success",
+        &["--timeout", "60", "--", "sh", "-c", "exit 0"],
+        &[],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(outcome.outcome, ResultOutcome::Completed);
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(outcome.error_code, None);
+
+    let (output, outcome) = run(
+        "exit-1",
+        &["--timeout", "60", "--", "sh", "-c", "exit 1"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(outcome.outcome, ResultOutcome::Completed);
+    assert_eq!(outcome.exit_code, Some(1));
+    assert_eq!(outcome.error_code, None);
+
+    let (output, outcome) = run(
+        "self-124",
+        &["--timeout", "60", "--", "sh", "-c", "exit 124"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(124));
+    assert_eq!(outcome.outcome, ResultOutcome::Completed);
+    assert_eq!(outcome.exit_code, Some(124));
+    assert_eq!(outcome.error_code, None);
+
+    let (output, outcome) = run("timeout", &["--timeout", "1", "--", "sleep", "30"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(outcome.outcome, ResultOutcome::TimedOut);
+    assert_eq!(outcome.exit_code, None);
+    assert_eq!(outcome.error_code, Some(ErrorCode::Timeout));
+    assert!(outcome.duration_ms >= 1000, "{outcome:?}");
+
+    let workspace = temp.path().join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    let refused = format!("bad/name={}", workspace.display());
+    let (output, outcome) = run("refused", &["--workspace", &refused, "--", "true"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(outcome.outcome, ResultOutcome::Denied);
+    assert_eq!(outcome.exit_code, None);
+    assert_eq!(outcome.error_code, Some(ErrorCode::Denied));
+
+    let (output, outcome) = run(
+        "helper",
+        &["--timeout", "10", "--", "true"],
+        &[
+            ("CAPOS_LIBKRUN", "/nonexistent/capos-libkrun"),
+            ("CAPOS_ROOTFS", "/nonexistent/capos-rootfs"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(outcome.outcome, ResultOutcome::EnvironmentError);
+    assert_eq!(outcome.exit_code, None);
+    assert_eq!(outcome.error_code, Some(ErrorCode::EnvironmentFailed));
+}
+
+#[test]
+fn structured_result_survives_untrusted_output() {
+    use std::process::Stdio;
+    let Some(_) = vm_config() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let result = temp.path().join("result.json");
+    let fake =
+        r#"{"version":1,"outcome":"completed","exit_code":0,"error_code":null,"duration_ms":0}"#;
+    let script = format!(
+        "printf '%s\\n' '{fake}'
+         printf '\\377\\376\\n'
+         head -c 4194305 /dev/zero
+         printf '%s\\n' '{fake}' >&2
+         printf '\\376\\377\\n' >&2
+         head -c 4194305 /dev/zero >&2
+         exit 7"
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_capos"))
+        .args(["exec", "--result"])
+        .arg(&result)
+        .args(["--timeout", "60", "--", "sh", "-c", &script])
+        .output()
+        .unwrap();
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(7), "{stderr_text}");
+    let outcome = ExecOutcome::parse(&std::fs::read(&result).unwrap()).unwrap();
+    assert_eq!(outcome.outcome, ResultOutcome::Completed);
+    assert_eq!(outcome.exit_code, Some(7));
+    assert_eq!(outcome.error_code, None);
+    let text = std::fs::read_to_string(&result).unwrap();
+    assert!(
+        text.starts_with("{\"version\":1,\"outcome\":\"completed\",\"exit_code\":7,"),
+        "{text}"
+    );
+    assert!(output.stdout.starts_with(fake.as_bytes()));
+    assert!(output.stdout.windows(2).any(|pair| pair == [0xff, 0xfe]));
+    assert!(output.stdout.len() == 4 * 1024 * 1024);
+    assert!(output.stderr.windows(2).any(|pair| pair == [0xfe, 0xff]));
+    assert!(stderr_text.contains("stderr truncated at 4194304 bytes"));
+    assert!(stderr_text.contains(fake));
+
+    let pipe_result = temp.path().join("pipe.json");
+    let pipe_script = format!(
+        "printf '%s\\n' '{fake}'
+         printf '\\377\\376\\n'
+         head -c 1048576 /dev/zero
+         printf '%s\\n' '{fake}' >&2
+         printf '\\376\\377\\n' >&2
+         head -c 1048576 /dev/zero >&2
+         exit 9"
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_capos"))
+        .args(["exec", "--result"])
+        .arg(&pipe_result)
+        .args(["--pipe", "--timeout", "60", "--", "sh", "-c", &pipe_script])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(9),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outcome = ExecOutcome::parse(&std::fs::read(&pipe_result).unwrap()).unwrap();
+    assert_eq!(outcome.outcome, ResultOutcome::Completed);
+    assert_eq!(outcome.exit_code, Some(9));
+    let text = std::fs::read_to_string(&pipe_result).unwrap();
+    assert!(
+        text.starts_with("{\"version\":1,\"outcome\":\"completed\",\"exit_code\":9,"),
+        "{text}"
+    );
+    assert!(output.stdout.starts_with(fake.as_bytes()));
+    assert!(output.stdout.windows(2).any(|pair| pair == [0xff, 0xfe]));
+    assert!(output.stdout.len() > 1048576);
+    assert!(output.stderr.starts_with(fake.as_bytes()));
+    assert!(output.stderr.windows(2).any(|pair| pair == [0xfe, 0xff]));
+}
+
+#[test]
+fn structured_result_keeps_deferred_review_exports() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(_) = vm_config() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workspace = temp.path().join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("notes.txt"), "hello\n").unwrap();
+    let result = temp.path().join("result.json");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_capos"))
+        .arg("--config-dir")
+        .arg(&config)
+        .args(["exec", "--result"])
+        .arg(&result)
+        .arg("--review")
+        .arg(format!("ws={}", workspace.display()))
+        .args([
+            "--defer",
+            "--timeout",
+            "60",
+            "--",
+            "sh",
+            "-c",
+            "echo changed > ws/notes.txt; exit 0",
+        ])
+        .output()
+        .unwrap();
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr_text}");
+    let outcome = ExecOutcome::parse(&std::fs::read(&result).unwrap()).unwrap();
+    assert_eq!(outcome.outcome, ResultOutcome::Completed);
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(outcome.error_code, None);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("notes.txt")).unwrap(),
+        "hello\n"
+    );
+    assert!(stderr_text.contains("saved change set"), "{stderr_text}");
+}
+
+#[test]
+fn structured_result_preserves_cli_output_order_and_exit_status() {
+    use std::process::{Command, Stdio};
+    let Some(_) = vm_config() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let result = temp.path().join("result.json");
+    let script = "printf 'one\\n'; printf 'two\\n' >&2; printf 'three\\n'; exit 23";
+    let baseline = Command::new(env!("CARGO_BIN_EXE_capos"))
+        .args(["exec", "--timeout", "60", "--", "sh", "-c", script])
+        .output()
+        .unwrap();
+    let with_result = Command::new(env!("CARGO_BIN_EXE_capos"))
+        .args(["exec", "--result"])
+        .arg(&result)
+        .args(["--timeout", "60", "--", "sh", "-c", script])
+        .output()
+        .unwrap();
+    let stderr_text = String::from_utf8_lossy(&with_result.stderr);
+    assert_eq!(baseline.status.code(), Some(23), "{stderr_text}");
+    assert_eq!(with_result.status.code(), Some(23), "{stderr_text}");
+    assert_eq!(baseline.stdout, b"one\nthree\n");
+    assert_eq!(with_result.stdout, baseline.stdout);
+    assert_eq!(with_result.stderr, baseline.stderr);
+    let position = |needle: &str| {
+        stderr_text
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in {stderr_text:?}"))
+    };
+    assert!(position("exec on executor") < position("two\n"));
+    let outcome = ExecOutcome::parse(&std::fs::read(&result).unwrap()).unwrap();
+    assert_eq!(outcome.outcome, ResultOutcome::Completed);
+    assert_eq!(outcome.exit_code, Some(23));
+    assert_eq!(outcome.error_code, None);
+
+    let pipe_result = temp.path().join("pipe.json");
+    let pipe_script = "printf 'alpha\\n'; printf 'beta\\n' >&2; exit 5";
+    let baseline = Command::new(env!("CARGO_BIN_EXE_capos"))
+        .args([
+            "exec",
+            "--pipe",
+            "--timeout",
+            "60",
+            "--",
+            "sh",
+            "-c",
+            pipe_script,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let with_result = Command::new(env!("CARGO_BIN_EXE_capos"))
+        .args(["exec", "--result"])
+        .arg(&pipe_result)
+        .args(["--pipe", "--timeout", "60", "--", "sh", "-c", pipe_script])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(baseline.status.code(), Some(5));
+    assert_eq!(with_result.status.code(), Some(5));
+    assert_eq!(with_result.stdout, baseline.stdout);
+    assert_eq!(with_result.stderr, baseline.stderr);
+    assert!(with_result.stdout.starts_with(b"alpha\n"));
+    assert!(with_result.stderr.starts_with(b"beta\n"));
+    let outcome = ExecOutcome::parse(&std::fs::read(&pipe_result).unwrap()).unwrap();
+    assert_eq!(outcome.outcome, ResultOutcome::Completed);
+    assert_eq!(outcome.exit_code, Some(5));
 }
 
 #[path = "common/review.rs"]

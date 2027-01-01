@@ -44,8 +44,9 @@ printf %s "${control%/*}" > "$fixture/scratch"
     let start = Instant::now();
     let error = vm.exec(&["true".into()], vec![]).unwrap_err();
     eprintln!("{error} (returned after {:?})", start.elapsed());
-    let Error::Failed(reason) = &error else {
-        panic!("{error}");
+    let reason = match &error {
+        Error::Failed(reason) | Error::TimedOut(reason) => reason,
+        _ => panic!("{error}"),
     };
     let scratch = fs::read_to_string(fixture.path().join("scratch")).unwrap();
     assert!(!scratch.is_empty());
