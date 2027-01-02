@@ -27,7 +27,7 @@
 - [x] 每次送件重查身分與核准。更換專案、撤權或重新核准均不能沿用舊授權下的可寫狀態。
 - [x] 驗證重複銷毀、擁有者中斷及異常退出。未確認回收時列出殘留，不回報清理成功。
 
-[首版 `capos env`](../docs/general-purpose-execution.md#一次性-vm-環境)採一次性 VM，不預設 M4 結論。2027-01-01 Apple Silicon macOS arm64：`just check` 通過，`profile environment_` 2 通過（含模擬異常殘留、重複銷毀、輸入與核准失效），`CAPOS_REQUIRE_VM=1` 的 `vm environment::` 2 通過、0 跳過（跨環境及跨次隔離、明確匯出、執行中銷毀遭拒及 SIGTERM 回收）。Linux KVM 尚未實測。
+[首版 `capos env`](../docs/general-purpose-execution.md#一次性-vm-環境)採一次性 VM，不預設 M4 結論。2027-01-01 Apple Silicon macOS arm64：`just check` 通過，`profile environment_` 2 通過（含模擬異常殘留、重複銷毀、輸入與核准失效），`CAPOS_REQUIRE_VM=1` 的 `vm environment::` 2 通過、0 跳過（跨環境及跨次隔離、明確匯出、執行中銷毀遭拒及 SIGTERM 回收）。2027-01-02 完成 Linux KVM 驗收（見 [M1 驗收紀錄](linux-kvm-validation.md#linux-kvm-驗收紀錄)）。
 
 ## M7　程序控制
 
@@ -40,7 +40,7 @@
 
 2027-01-01，Apple Silicon macOS arm64：`just check` 通過，`--lib exec_result` 3 通過、`--bin capos profile::environment` 2 通過（含分段訊息、非專用通道拒絕及回收失敗優先於取消）。`target/with-vm env CAPOS_REQUIRE_VM=1 cargo test -p capos --test vm -- --test-threads=1` 58 通過、0 跳過，其中 7 項 M7 實機案例驗證 5 MiB 二進位雙向傳輸與 EOF、偽造事件、下游和擁有者斷線、stderr 塞滿仍可取消、PTY 合流與尺寸變更及還原、取消與退出競爭、子程序與 helper 回收、PID／舊代號／跨環境取消遭拒、逾時與輸入變更。
 
-同日 `just host-test` 331 通過、0 失敗、28 略過（既有選用測試，需額外 CLI、登入、Nix 工具包或 npm 映像）。文件的 Python 範例已在新建的離線環境驗證正常完成和取消。Linux KVM 尚未實測。
+同日 `just host-test` 331 通過、0 失敗、28 略過（既有選用測試，需額外 CLI、登入、Nix 工具包或 npm 映像）。文件的 Python 範例已在新建的離線環境驗證正常完成和取消。2027-01-02 完成 Linux KVM 驗收（見 [M1 驗收紀錄](linux-kvm-validation.md#linux-kvm-驗收紀錄)）。
 
 ## M8　資源計量與配額
 
@@ -49,7 +49,7 @@
 - [x] 每項數字附單位、計量範圍與缺測表示。取樣峰值不得標為硬上限；未支援的必要配額在啟動前拒絕。
 - [x] 逐項測試接近及超過限制，檢查 M5 能指出觸發原因，且中止後不留下程序或不完整的匯出。
 
-2027-01-01 Apple Silicon macOS arm64：[首版資源報告與支援表](../docs/general-purpose-execution.md#單次資源報告)已實作。`just check`、`cargo test -p capos --test exec_result`（10 通過，含超範圍配置及必要配額）和 `target/with-vm env CAPOS_REQUIRE_VM=1 cargo test -p capos --test vm metered_execution`（1 通過、0 跳過）驗證近上限、超限、逾時及無殘留匯出。Linux KVM 未實測。
+2027-01-01 Apple Silicon macOS arm64：[首版資源報告與支援表](../docs/general-purpose-execution.md#單次資源報告)已實作。`just check`、`cargo test -p capos --test exec_result`（10 通過，含超範圍配置及必要配額）和 `target/with-vm env CAPOS_REQUIRE_VM=1 cargo test -p capos --test vm metered_execution`（1 通過、0 跳過）驗證近上限、超限、逾時及無殘留匯出。2027-01-02 完成 Linux KVM 驗收（見 [M1 驗收紀錄](linux-kvm-validation.md#linux-kvm-驗收紀錄)）。
 
 ## M5 開發驗證紀錄
 
@@ -62,4 +62,4 @@
 | `cargo test -p capos --test exec_result` | 8 通過（不開 VM）：拒絕啟動、缺少 VM 設定、helper 故障、結果路徑限制，以及範例呼叫端拒絕缺失／截斷／版本不符 |
 | `target/with-vm env CAPOS_REQUIRE_VM=1 cargo test --locked --no-fail-fast -- --test-threads=1` | 307 通過、0 失敗、28 略過（皆為需額外 CLI、Nix bundle 或 npm 映像的既有選用測試）。其中 `vm` 45 通過（含 4 項 M5 實機測試）、`exec_result` 8 通過 |
 
-M5 實機案例涵蓋同一支 `probes/exec-result.py` 的成功、命令退出 1、命令自行退出 124、真正逾時、拒絕啟動與 helper 異常；兩條輸出流寫入假成功 JSON、非 UTF-8 與超過 4 MiB 的資料不影響結果；未使用 `--result` 與使用時的退出碼、stdout 與 stderr 位元組及順序相同。Linux KVM 尚未實測；`exec_result` 已加入 `probes/check-linux-vm.sh` 的無 VM 組，`vm` 的 M5 實機測試會隨 Linux 驗收執行。
+M5 實機案例涵蓋同一支 `probes/exec-result.py` 的成功、命令退出 1、命令自行退出 124、真正逾時、拒絕啟動與 helper 異常；兩條輸出流寫入假成功 JSON、非 UTF-8 與超過 4 MiB 的資料不影響結果；未使用 `--result` 與使用時的退出碼、stdout 與 stderr 位元組及順序相同。`exec_result` 已加入 `probes/check-linux-vm.sh` 的無 VM 組；2027-01-02 完成 Linux KVM 驗收（見 [M1 驗收紀錄](linux-kvm-validation.md#linux-kvm-驗收紀錄)）。

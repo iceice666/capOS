@@ -1,6 +1,6 @@
 # 下一個里程碑：Linux KVM 實機驗收
 
-提案日期 2026-12-31 · 已加入專項驗收、撤權測試與報表，待 Linux KVM 實測
+提案日期 2026-12-31 · 2027-01-02 完成 Linux KVM 驗收
 
 **目標**是讓維護者在一台 x86_64 Linux 主機上，用 `just linux-vm-test` 確認 capOS 真的啟動了 VM、拒絕未授權的操作，且只把核准的修改寫回主機。再用同一台主機量出單次執行、快取與批次執行的成本，供開發者選擇工作流程。
 
@@ -17,7 +17,7 @@
 - [x] 在 [justfile](../justfile) 加入 `linux-vm-test`，沿用 [Linux devShell](../flake.nix) 提供的 `CAPOS_LIBKRUN` 和 `CAPOS_ROOTFS`。先用 `capos exec -- uname -s` 確認 guest 回傳 `Linux`，再以單執行緒跑完整的 `vm` 整合測試。
 - [x] 在 `vm_config` 加入測試專用的 `CAPOS_REQUIRE_VM=1`。驗收指令開啟此模式，原本會跳過的分支一律報錯並說明原因。一般 `cargo test` 保留既有行為。
 - [x] 分開列出實機測試、模擬 helper 測試與跳過項目。
-- [ ] 在 x86_64 Linux 驗證缺少任一必要環境變數或無權開啟 KVM 時，驗收指令須以非零狀態結束，一般測試仍回報跳過。設定齊全但映像開機失敗時，兩種模式都須報錯。
+- [x] 在 x86_64 Linux 驗證缺少任一必要環境變數或無權開啟 KVM 時，驗收指令須以非零狀態結束，一般測試仍回報跳過。設定齊全但映像開機失敗時，兩種模式都須報錯。
 
 另在無法開啟 `/dev/kvm` 的 Linux 帳號下保留 devShell 的兩個變數，分別執行下列指令。第一個應印出 `skipped: cannot open /dev/kvm`，第二個應以 `VM required` 失敗，第三個應在開機前失敗。無需變更裝置權限。
 
@@ -51,9 +51,9 @@ just linux-profile-bench 30
 just bench-report 30
 ```
 
-- [ ] 以 [現有探測程式](../probes/bench-vm.py) 取得兩份 CSV。檢查 `bench-vm.csv` 的 5 組共 150 筆，以及 `bench-profiles.csv` 的 4 組共 120 筆。每組須有 30 筆，保留慢樣本，缺漏或快取結果不符就查明原因後重跑。
-- [ ] 在 [VM 效能量測](../docs/vm-benchmarks.md) 記錄版本、CPU、核心版本、libkrun、映像、建置模式與 VM 配額。列出總耗時 p50、p95、峰值 RSS 中位數及批次實際重編次數。註明 `tmp_mib` 只反映命令結束時的 guest 用量。
-- [ ] 用正式 profile 的結果回答兩個問題。相同輸入要再命中幾次才能抵銷首次發布成本？五步批次比五次獨立冷建置節省多少時間？用單次中位數乘五推估時標明估算，若命中沒有節省時間就明列結果。
+- [x] 以 [現有探測程式](../probes/bench-vm.py) 取得兩份 CSV。檢查 `bench-vm.csv` 的 5 組共 150 筆，以及 `bench-profiles.csv` 的 4 組共 120 筆。每組須有 30 筆，保留慢樣本，缺漏或快取結果不符就查明原因後重跑。
+- [x] 在 [VM 效能量測](../docs/vm-benchmarks.md) 記錄版本、CPU、核心版本、libkrun、映像、建置模式與 VM 配額。列出總耗時 p50、p95、峰值 RSS 中位數及批次實際重編次數。註明 `tmp_mib` 只反映命令結束時的 guest 用量。
+- [x] 用正式 profile 的結果回答兩個問題。相同輸入要再命中幾次才能抵銷首次發布成本？五步批次比五次獨立冷建置節省多少時間？用單次中位數乘五推估時標明估算，若命中沒有節省時間就明列結果。
 
 ## 完成條件與範圍
 
@@ -73,3 +73,20 @@ just bench-report 30
 | CLI 與腳本 | CLI 缺少任一必要變數或 libkrun 無法載入均以狀態碼 2 退出。驗收腳本通過 Bash 語法檢查，使用替身指令檢查分組及失敗處理。自訂 CLI 路徑含空格的探測通過 |
 
 本次沒有啟動 VM。Linux 實機通過數及跳過數待記錄。尚待驗證 KVM 權限不足、空映像開機失敗、完整 `vm` 和 `profile` 測試、兩個 Cargo 探測及正式效能量測。實機驗收時請分別記錄三組測試摘要、負向案例、Cargo 探測結果及版本，並將量測表補入效能文件。
+
+## Linux KVM 驗收紀錄
+
+2027-01-02，GitHub-hosted Ubuntu 24.04 x86_64 runner：4 vCPU AMD EPYC 7763、16 GiB RAM、Linux 7.0.0-1020-azure。使用 Nix 2.36.0、Rust 1.101.0、guest Cargo 1.100.0、libkrun 1.19.8、debug CLI、預設 2 vCPU 與 4096 MiB guest RAM。映像為 nixpkgs 建置的標準、Cargo 與 rustfmt `capos-guest-rootfs`。runner 的 `/dev/kvm` 預設為 `root:kvm` 660，測試前以 `sudo chmod a+rw /dev/kvm` 開放。程式碼為 `09cfd78`，執行 `nix develop --command just linux-vm-test`。
+
+| 檢查 | 結果 |
+| --- | --- |
+| `just check` | 格式、工作區與 Wasm guest 的 Clippy 通過 |
+| `Real VM tests` | 61 通過、0 失敗、0 跳過（2 項開機前拒絕另列） |
+| 開機前拒絕 | 2 通過 |
+| Profile 政策與模擬 helper | 16 通過 |
+| 結構化結果 | 10 通過 |
+| Negative controls | 缺少 `CAPOS_LIBKRUN` 或 `CAPOS_ROOTFS` 時一般模式回報 `skipped`、嚴格模式失敗；空映像在兩種模式都失敗。無權讀寫 `/dev/kvm` 或缺少任一變數時，`probes/check-linux-vm.sh` 以狀態 1 結束 |
+| 離線 Cargo 探測 | `probes/check-cargo.sh` 與 `probes/check-cargo-cache.sh` 通過，含快取隔離、失效、撤權與批次重用 |
+| 量測 | 30 輪的 `bench-vm.csv`（150 筆）與 `bench-profiles.csv`（120 筆）通過 `just bench-report 30`，見 [Linux KVM 實測](../docs/vm-benchmarks.md#linux-kvm-實測) |
+
+`just linux-vm-test` 在 GitHub Actions 的 `ubuntu-24.04` runner 執行。另以 `sudo chmod 600 /dev/kvm` 模擬無權讀寫，以及 `env -u CAPOS_LIBKRUN`、`env -u CAPOS_ROOTFS` 執行 `probes/check-linux-vm.sh`，三者皆以狀態 1 結束。Linux 的 Clippy 要求移除 `openpty` 的 `&mut`（`71c471b`）；符號連結的 `CAPOS_ROOTFS` 在 Linux 會找不到 `/init.krun`，已在 `09cfd78` 與 macOS 一樣先解析路徑。標記 `#[ignore]` 的 npm 與 pip 映像測試不在本次驗收範圍。

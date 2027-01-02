@@ -29,7 +29,7 @@ Guest 用 Bash 的 `EPOCHREALTIME` 計算首次命令 `first_ms` 和每輪後四
 
 ## Linux KVM 量測流程
 
-Linux 實測結果待補。在同一台 x86_64 Linux 主機的 devShell 中先通過 [KVM 專項驗收](../README.md#linux-kvm-專項驗收)。以下指令先各試跑一輪，確認兩份檔案都可解析，再覆寫為正式的 30 輪結果。任一指令失敗就停止，查明原因後重跑。請一併保存兩份 CSV 和執行紀錄，避免混用不同主機或版本的資料。
+Linux 實測結果見 [Linux KVM 實測](#linux-kvm-實測)。在同一台 x86_64 Linux 主機的 devShell 中先通過 [KVM 專項驗收](../README.md#linux-kvm-專項驗收)。以下指令先各試跑一輪，確認兩份檔案都可解析，再覆寫為正式的 30 輪結果。任一指令失敗就停止，查明原因後重跑。請一併保存兩份 CSV 和執行紀錄，避免混用不同主機或版本的資料。
 
 ```sh
 just linux-bench 1 && just linux-profile-bench 1 && just bench-report 1
@@ -52,6 +52,37 @@ CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" "${CARGO_TARGET_DIR:-target}/debug
 
 成本估算只使用正式 profile 的總時間 p50。首次額外成本為 `max(0, miss − plain)`，每次命中節省 `plain − hit`。兩者相除後無條件進位，即為抵銷首次成本所需的後續命中次數。若命中沒有省時，報表會明列。五步批次節省時間估算為 `5 × plain − five`，其中五次獨立冷建置的總時間由單次中位數推估。
 
+## Linux KVM 實測
+
+2027-01-02，GitHub-hosted Ubuntu 24.04 x86_64 runner：4 vCPU AMD EPYC 7763、15 GiB 可用記憶體、Linux 7.0.0-1020-azure。使用 Nix 2.36.0、Rust 1.101.0、guest Cargo 1.100.0、libkrun 1.19.8、debug CLI、2 vCPU 與 4096 MiB guest RAM。原始碼為 `43dc222`（主機程式碼同 `7bef47c` 加上 `openpty` 修正）。映像為 `target/guest-rootfs{,-cargo,-rustfmt}` 連結的 `capos-guest-rootfs` store path，初始快取為 296,960 bytes。每組 30 筆，共啟動 150 次受測 VM，兩份 CSV 通過 `just bench-report 30`。runner 的 `/dev/kvm` 需先 `sudo chmod a+rw /dev/kvm`。
+
+表中時間單位為毫秒，每格為 p50 / p95。RSS 欄為各次峰值的中位數，單位為 MiB。
+
+| 工作 | CLI 總時間 | 準備 | 開機與掛載 | 首次命令 | 收尾 | RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 空命令 | 1282.3 / 1324.3 | 4.9 / 5.0 | 1137.7 / 1187.3 | 0.1 / 0.1 | 82.6 / 98.7 | 207 |
+| rustfmt | 1592.6 / 1635.7 | 4.9 / 6.0 | 1192.2 / 1244.4 | 246.2 / 253.8 | 105.2 / 116.6 | 267 |
+| Cargo 完整建置 | 3093.2 / 3156.7 | 4.8 / 5.0 | 1199.7 / 1250.3 | 1409.5 / 1464.0 | 101.7 / 112.3 | 401 |
+| Cargo 還原快取 | 1912.6 / 1977.0 | 4.9 / 5.0 | 1229.4 / 1271.4 | 257.3 / 265.1 | 84.8 / 93.4 | 247 |
+| Cargo 同機五次合計 | 3723.1 / 3819.7 | 4.9 / 4.9 | 1201.8 / 1252.2 | 1407.9 / 1463.1 | 101.8 / 111.3 | 403 |
+
+rustfmt 的額外 diff 耗時 5.9 / 6.0 ms。三組 Cargo 的時間戳校正中位數依序為 335.3、310.3、340.3 ms；同機後四次建置平均每次的 p50 / p95 為 154.8 / 168.2 ms。結束時 tmpfs 用量為空命令 0、rustfmt 約 4 KiB、Cargo 各組 1.363 MiB。
+
+正式專案快取與批次 CLI 的 Linux 量測：
+
+| 正式 CLI 流程 | p50 毫秒 | p95 毫秒 | RSS MiB |
+| --- | ---: | ---: | ---: |
+| 關閉快取，單次建置 | 2829.413 | 2890.949 | 400 |
+| 未命中，建置與發布 | 2990.908 | 3072.780 | 401 |
+| 命中，還原與建置 | 1688.520 | 1730.291 | 247 |
+| 關閉快取，同一 VM 連建五次合計 | 3417.597 | 3477.720 | 404 |
+
+30 輪共 120 次 VM 啟動。批次組每輪執行五次相同的 `cargo build --offline --message-format=json`；150 次 Cargo 呼叫中 30 次實際編譯、120 次沿用產物，沒有輪次出現額外重建。命中時中位耗時較關閉快取降低約 40%，未命中時增加約 6%。
+
+依 `just bench-report 30` 的估算，首次未命中的額外成本為 161.5 ms（2990.908 − 2829.413），每次命中節省 1140.9 ms（2829.413 − 1688.520），無條件進位後需再命中 1 次才能抵銷發布成本。五步批次 p50 為 3417.6 ms，五次獨立冷建置以單次中位數乘五推估為 14147.1 ms，節省約 10729.5 ms（75.8%）；這是估算，不是直接量測五次獨立建置的總和。
+
+Linux 的開機與掛載中位數約 1.14 至 1.23 秒，高於 Apple Silicon 的 0.14 至 0.16 秒；`tmp_mib` 只反映命令結束時的 guest `/tmp` 與 `/layers` 用量。這些數字只適用於這台 runner 與這些映像，不同主機或映像的結果應分開記錄。
+
 ## Apple Silicon 實測
 
 2026-12-30，Apple M5 Pro、64 GiB、macOS 26.7.2 arm64。使用 debug CLI、2 vCPU、4096 MiB guest RAM、Cargo 1.100.0。每組 30 筆，共啟動 150 次受測 VM。初始快取為 296,960 bytes。
@@ -72,11 +103,11 @@ rustfmt 的額外 diff 耗時 6.4 / 6.9 ms。三組 Cargo 的時間戳校正中�
 
 - 此合成專案還原快取後，總時間中位數降低約 36%。[選用的 Cargo 短期快取](general-purpose-execution.md#離線-cargo-短期快取) 已加入修改原始碼與撤權的實機測試。後續量測涵蓋正式流程的快照與驗證，以及不同封包大小的傳輸成本。
 - 同機後四次建置平均每次耗時的 p50 / p95 為 36.4 / 37.7 ms。已知要連跑多個固定步驟時，可以在同一組授權內批次執行。這些數字無法預測跨終端的長駐服務延遲或閒置記憶體，暫不加入 caposd。
-- 小型格式化工作的開機與掛載時間高於格式化本身。批次格式化多個檔案值得優先測試。Linux KVM 仍需獨立實測。
+- 小型格式化工作的開機與掛載時間高於格式化本身。批次格式化多個檔案值得優先測試。Linux KVM 的結果見 [Linux KVM 實測](#linux-kvm-實測)。
 
 ## 正式專案快取與批次執行
 
-另用 `nix develop -c just macos-profile-bench` 量測 [Cargo 快取與批次 CLI](general-purpose-execution.md#同一個-app-的批次執行)。Linux 入口為 `nix develop -c just linux-profile-bench`，尚未在 KVM 實測。最後可加上輪數，預設 30 輪。原始資料寫入 `target/bench-profiles.csv`。
+另用 `nix develop -c just macos-profile-bench` 量測 [Cargo 快取與批次 CLI](general-purpose-execution.md#同一個-app-的批次執行)。Linux 入口為 `nix develop -c just linux-profile-bench`，結果見 [Linux KVM 實測](#linux-kvm-實測)。最後可加上輪數，預設 30 輪。原始資料寫入 `target/bench-profiles.csv`。
 
 探測程式在私人暫存目錄建立並核准兩個合成的 Cargo app，分別開啟與關閉快取。兩者都使用相同的 256 模組專案。每輪更動一個模組的回傳值，將四組測試打散並讓未命中先於命中。每次 CLI 都會載入設定、重驗授權、啟動新 VM 並等候退出。未命中與命中都包含工作區快照與基準摘要，分別計入發布與還原。首次核准及每輪更動測試檔的時間不計入。
 
