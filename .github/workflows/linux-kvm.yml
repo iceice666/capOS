@@ -1,19 +1,25 @@
-name: linux kvm acceptance
+name: Linux KVM
 
 on:
   push:
-    branches: [ci/linux-kvm-acceptance]
+    branches: [main]
     paths-ignore:
-      - .github/**
       - docs/**
       - plans/**
+      - README.md
+  pull_request:
+    paths-ignore:
+      - docs/**
+      - plans/**
+      - README.md
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  acceptance:
+  vm:
+    name: VM acceptance
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -28,15 +34,44 @@ jobs:
       - uses: nixbuild/nix-quick-install-action@v36
 
       - name: Run linux-vm-test
-        run: |
-          set -o pipefail
-          nix --version
-          nix develop --command just linux-vm-test 2>&1 | tee /tmp/linux-vm-test.log
+        run: nix develop --command just linux-vm-test
 
-      - name: Upload log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-vm-test-log
-          path: /tmp/linux-vm-test.log
-          if-no-files-found: ignore
+  npm:
+    name: npm image tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable /dev/kvm
+        run: sudo chmod a+rw /dev/kvm
+
+      - uses: nixbuild/nix-quick-install-action@v36
+
+      - name: Run npm tests
+        run: |
+          nix develop --command bash -c '
+            set -euo pipefail
+            nix build .#guest-rootfs-npm --out-link target/guest-rootfs-npm
+            CAPOS_ROOTFS="$PWD/target/guest-rootfs-npm" cargo test --locked -p capos --test npm -- --ignored --test-threads=1
+          '
+
+  pip:
+    name: pip image tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable /dev/kvm
+        run: sudo chmod a+rw /dev/kvm
+
+      - uses: nixbuild/nix-quick-install-action@v36
+
+      - name: Run pip tests
+        run: |
+          nix develop --command bash -c '
+            set -euo pipefail
+            nix build .#guest-rootfs-pip --out-link target/guest-rootfs-pip
+            CAPOS_ROOTFS="$PWD/target/guest-rootfs-pip" cargo test --locked -p capos --test pip -- --ignored --test-threads=1
+          '

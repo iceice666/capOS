@@ -1,11 +1,12 @@
-name: linux kvm benchmark
+name: Linux KVM benchmarks
 
 on:
-  push:
-    branches: [ci/linux-kvm-acceptance]
-    paths:
-      - .github/workflows/linux-bench.yml
   workflow_dispatch:
+    inputs:
+      rounds:
+        description: Rounds per case
+        default: "30"
+        required: false
 
 permissions:
   contents: read
@@ -18,34 +19,26 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Enable /dev/kvm
-        run: |
-          sudo chmod a+rw /dev/kvm
+        run: sudo chmod a+rw /dev/kvm
 
       - uses: nixbuild/nix-quick-install-action@v36
 
       - name: Run benchmarks
+        env:
+          CAPOS_BENCH_ROUNDS: ${{ inputs.rounds }}
         run: |
-          set -o pipefail
+          set -euo pipefail
           nix develop --command bash -c '
             set -euo pipefail
-            {
-              echo "commit: $(git rev-parse HEAD)"
-              echo "status:"; git status --short
-              uname -mrs
-              grep -m1 "model name" /proc/cpuinfo
-              echo "cpus: $(nproc)"
-              free -m
-              rustc --version
-              cargo --version
-              readlink -f "$CAPOS_LIBKRUN" || true
-            } | tee /tmp/bench-env.log
-            just linux-bench 1 && just linux-profile-bench 1 && just bench-report 1
-            just linux-bench 30 && just linux-profile-bench 30 && just bench-report 30
-            echo "--- after 30 runs ---"
-            ls -l target/bench-vm.csv target/bench-profiles.csv
-            readlink -f target/guest-rootfs target/guest-rootfs-cargo target/guest-rootfs-rustfmt
-            CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" "${CARGO_TARGET_DIR:-target}/debug/capos" exec -- cargo --version
-            wc -l target/bench-vm.csv target/bench-profiles.csv
+            echo "commit: $(git rev-parse HEAD)"
+            uname -mrs
+            grep -m1 "model name" /proc/cpuinfo
+            rustc --version
+            cargo --version
+            readlink -f "$CAPOS_LIBKRUN" || true
+            just linux-bench "$CAPOS_BENCH_ROUNDS"
+            just linux-profile-bench "$CAPOS_BENCH_ROUNDS"
+            just bench-report "$CAPOS_BENCH_ROUNDS"
           ' 2>&1 | tee /tmp/linux-bench.log
 
       - name: Upload results
@@ -57,5 +50,4 @@ jobs:
             target/bench-vm.csv
             target/bench-profiles.csv
             /tmp/linux-bench.log
-            /tmp/bench-env.log
           if-no-files-found: ignore
