@@ -1,6 +1,6 @@
 # 第三階段：組合執行環境（M9–M12）
 
-[回到路線圖](README.md) · M9–M11 已通過 Apple Silicon 與 Linux KVM 驗收；M12 的 npm 與 pip 映像測試仍待 Linux 實測。驗收情境是從同一份專案分出兩個實驗，分別建置、取回測試報表，最後只審閱選中的修改。由呼叫端比較結果。
+[回到路線圖](README.md) · M9–M12 首版已在 Apple Silicon 與 Linux KVM 通過驗收。驗收情境是從同一份專案分出兩個實驗，分別建置、取回測試報表，最後只審閱選中的修改。由呼叫端比較結果。
 
 ## M9　工作區快照與分支
 
@@ -46,4 +46,4 @@
 
 - npm 4 通過、0 跳過。含同範圍及越界重新導向、未授權來源、錯誤 CA、損毀封包、只在離線安裝時執行腳本，以及下載途中改寫兩份清單和專案腳本仍使用原副本。
 - pip 4 通過、0 跳過。含兩次乾淨建置、來源或路徑越界、SHA-256 不符、下載成功但缺少間接依賴時止於離線驗證。兩組都驗證憑證僅由主機加入、建置沒有代理與憑證、原專案未被建置改寫。
-- `just host-test` 340 通過、0 失敗、33 略過（含上述另跑的 8 項，另 25 項需選用 CLI、登入或 Nix 工具包）。標準 `vm` 組 63 通過、0 跳過。Linux 上的 npm 與 pip 映像測試尚未執行。
+- `just host-test` 340 通過、0 失敗、33 略過（含上述另跑的 8 項，另 25 項需選用 CLI、登入或 Nix 工具包）。標準 `vm` 組 63 通過、0 跳過。2027-01-02 在 x86_64 Linux 的 GitHub-hosted Ubuntu 24.04 runner（KVM API 12、libkrun 1.19.8、Rust 1.101.0）重建 `guest-rootfs-npm` 與 `guest-rootfs-pip`，以各自的 `CAPOS_ROOTFS` 執行 `cargo test -p capos --test <npm 或 pip> -- --ignored --test-threads=1`：npm 4 通過、pip 4 通過、0 失敗、0 跳過。這次執行使用 `10c1b34`。
