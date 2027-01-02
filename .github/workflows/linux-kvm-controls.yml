@@ -1,0 +1,59 @@
+name: linux kvm controls
+
+on:
+  push:
+    branches: [ci/linux-kvm-acceptance]
+    paths:
+      - .github/workflows/linux-kvm-controls.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: nixbuild/nix-quick-install-action@v36
+
+      - name: Guard checks without /dev/kvm access or variables
+        run: |
+          set +e
+          nix develop --command bash -c '
+            set +e
+            bash probes/check-linux-vm.sh > /tmp/no-kvm.log 2>&1; echo "no-kvm exit=$?"; cat /tmp/no-kvm.log
+            env -u CAPOS_LIBKRUN bash probes/check-linux-vm.sh > /tmp/no-libkrun.log 2>&1; echo "no-libkrun exit=$?"; cat /tmp/no-libkrun.log
+            env -u CAPOS_ROOTFS bash probes/check-linux-vm.sh > /tmp/no-rootfs.log 2>&1; echo "no-rootfs exit=$?"; cat /tmp/no-rootfs.log
+            exit 0
+          ' | tee /tmp/linux-kvm-controls.log
+
+      - name: Enable /dev/kvm
+        run: sudo chmod a+rw /dev/kvm
+
+      - name: Repeated cargo image boot
+        run: |
+          set -o pipefail
+          nix develop --command bash -c '
+            set -u
+            cargo build --locked -p capos
+            nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
+            rootfs=$(readlink -f target/guest-rootfs-cargo)
+            for i in $(seq 1 10); do
+              out=$(CAPOS_ROOTFS="$rootfs" target/debug/capos exec -- cargo --version 2>&1)
+              code=$?
+              printf "boot %s exit=%s %s\n" "$i" "$code" "$(echo "$out" | tail -1)"
+            done
+          ' | tee /tmp/linux-kvm-boots.log
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-kvm-controls-log
+          path: |
+            /tmp/linux-kvm-controls.log
+            /tmp/linux-kvm-boots.log
+          if-no-files-found: ignore
