@@ -1,0 +1,38 @@
+name: linux kvm acceptance
+
+on:
+  push:
+    branches: [ci/linux-kvm-acceptance]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable /dev/kvm
+        run: |
+          ls -l /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          python3 -c 'import os, fcntl; fd = os.open("/dev/kvm", os.O_RDWR); print("KVM API", fcntl.ioctl(fd, 0xAE00)); os.close(fd)'
+
+      - uses: nixbuild/nix-quick-install-action@v36
+
+      - name: Run linux-vm-test
+        run: |
+          set -o pipefail
+          nix --version
+          nix develop --command just linux-vm-test 2>&1 | tee /tmp/linux-vm-test.log
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-vm-test-log
+          path: /tmp/linux-vm-test.log
+          if-no-files-found: ignore
