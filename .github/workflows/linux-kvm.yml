@@ -3,6 +3,10 @@ name: linux kvm acceptance
 on:
   push:
     branches: [ci/linux-kvm-acceptance]
+    paths-ignore:
+      - .github/**
+      - docs/**
+      - plans/**
   workflow_dispatch:
 
 permissions:

@@ -1,0 +1,61 @@
+name: linux kvm benchmark
+
+on:
+  push:
+    branches: [ci/linux-kvm-acceptance]
+    paths:
+      - .github/workflows/linux-bench.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable /dev/kvm
+        run: |
+          sudo chmod a+rw /dev/kvm
+
+      - uses: nixbuild/nix-quick-install-action@v36
+
+      - name: Run benchmarks
+        run: |
+          set -o pipefail
+          nix develop --command bash -c '
+            set -euo pipefail
+            {
+              echo "commit: $(git rev-parse HEAD)"
+              echo "status:"; git status --short
+              uname -mrs
+              grep -m1 "model name" /proc/cpuinfo
+              echo "cpus: $(nproc)"
+              free -m
+              rustc --version
+              cargo --version
+              readlink -f "$CAPOS_LIBKRUN" || true
+            } | tee /tmp/bench-env.log
+            just linux-bench 1 && just linux-profile-bench 1 && just bench-report 1
+            just linux-bench 30 && just linux-profile-bench 30 && just bench-report 30
+            echo "--- after 30 runs ---"
+            ls -l target/bench-vm.csv target/bench-profiles.csv
+            readlink -f target/guest-rootfs target/guest-rootfs-cargo target/guest-rootfs-rustfmt
+            CAPOS_ROOTFS="$PWD/target/guest-rootfs-cargo" "${CARGO_TARGET_DIR:-target}/debug/capos" exec -- cargo --version
+            wc -l target/bench-vm.csv target/bench-profiles.csv
+          ' 2>&1 | tee /tmp/linux-bench.log
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-bench-results
+          path: |
+            target/bench-vm.csv
+            target/bench-profiles.csv
+            /tmp/linux-bench.log
+            /tmp/bench-env.log
+          if-no-files-found: ignore
