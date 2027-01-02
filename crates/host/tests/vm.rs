@@ -1682,7 +1682,13 @@ mod tty {
             // SAFETY: openpty returns two distinct owned descriptors on success.
             let (master, slave) = unsafe {
                 assert_eq!(
-                    libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), &mut size),
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        null_mut(),
+                        null_mut(),
+                        std::ptr::from_mut(&mut size),
+                    ),
                     0
                 );
                 (File::from_raw_fd(master), File::from_raw_fd(slave))
