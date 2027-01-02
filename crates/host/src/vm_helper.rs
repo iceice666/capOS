@@ -117,13 +117,11 @@ pub fn enter(
     mounts: &[HelperMount],
     proxy_socket: Option<&Path>,
 ) -> Result<()> {
-    // On Darwin, libkrun 1.19 can hang activating virtiofs when given
-    // the result symlink from nix build instead of the store directory.
-    #[cfg(target_os = "macos")]
+    // libkrun 1.19 does not take the result symlink from nix build: on Darwin
+    // virtiofs can hang and on Linux the guest cannot find its root.
     let rootfs = rootfs
         .canonicalize()
         .context("cannot resolve guest rootfs")?;
-    #[cfg(target_os = "macos")]
     let rootfs = rootfs.as_path();
 
     let check = |what: &str, code: i32| {

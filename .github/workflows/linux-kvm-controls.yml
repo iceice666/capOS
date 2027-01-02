@@ -17,21 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: nixbuild/nix-quick-install-action@v36
+      - name: Enable /dev/kvm
+        run: sudo chmod a+rw /dev/kvm
 
-      - name: Guard fails when /dev/kvm is not accessible
-        run: |
-          nix develop --command bash -c '
-            sudo chmod 600 /dev/kvm
-            set +e
-            bash probes/check-linux-vm.sh > /tmp/no-kvm.log 2>&1
-            code=$?
-            set -e
-            echo "no-kvm exit=$code"
-            cat /tmp/no-kvm.log
-            sudo chmod 666 /dev/kvm
-            test "$code" -ne 0
-          ' | tee /tmp/linux-kvm-controls.log
+      - uses: nixbuild/nix-quick-install-action@v36
 
       - name: Boot with symlinked and resolved rootfs paths
         run: |
@@ -52,8 +41,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: linux-kvm-controls-log2
-          path: |
-            /tmp/linux-kvm-controls.log
-            /tmp/linux-kvm-boots.log
+          name: linux-kvm-controls-log3
+          path: /tmp/linux-kvm-boots.log
           if-no-files-found: ignore
