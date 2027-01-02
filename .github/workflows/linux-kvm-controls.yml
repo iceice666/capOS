@@ -19,32 +19,32 @@ jobs:
 
       - uses: nixbuild/nix-quick-install-action@v36
 
-      - name: Guard checks without /dev/kvm access or variables
+      - name: Guard fails when /dev/kvm is not accessible
         run: |
-          set +e
           nix develop --command bash -c '
+            sudo chmod 600 /dev/kvm
             set +e
-            bash probes/check-linux-vm.sh > /tmp/no-kvm.log 2>&1; echo "no-kvm exit=$?"; cat /tmp/no-kvm.log
-            env -u CAPOS_LIBKRUN bash probes/check-linux-vm.sh > /tmp/no-libkrun.log 2>&1; echo "no-libkrun exit=$?"; cat /tmp/no-libkrun.log
-            env -u CAPOS_ROOTFS bash probes/check-linux-vm.sh > /tmp/no-rootfs.log 2>&1; echo "no-rootfs exit=$?"; cat /tmp/no-rootfs.log
-            exit 0
+            bash probes/check-linux-vm.sh > /tmp/no-kvm.log 2>&1
+            code=$?
+            set -e
+            echo "no-kvm exit=$code"
+            cat /tmp/no-kvm.log
+            sudo chmod 666 /dev/kvm
+            test "$code" -ne 0
           ' | tee /tmp/linux-kvm-controls.log
 
-      - name: Enable /dev/kvm
-        run: sudo chmod a+rw /dev/kvm
-
-      - name: Repeated cargo image boot
+      - name: Boot with symlinked and resolved rootfs paths
         run: |
-          set -o pipefail
           nix develop --command bash -c '
             set -u
             cargo build --locked -p capos
             nix build .#guest-rootfs-cargo --out-link target/guest-rootfs-cargo
-            rootfs=$(readlink -f target/guest-rootfs-cargo)
-            for i in $(seq 1 10); do
-              out=$(CAPOS_ROOTFS="$rootfs" target/debug/capos exec -- cargo --version 2>&1)
-              code=$?
-              printf "boot %s exit=%s %s\n" "$i" "$code" "$(echo "$out" | tail -1)"
+            for rootfs in "$PWD/target/guest-rootfs-cargo" "$(readlink -f target/guest-rootfs-cargo)"; do
+              for i in 1 2 3 4 5; do
+                out=$(CAPOS_ROOTFS="$rootfs" target/debug/capos exec -- cargo --version 2>&1)
+                code=$?
+                printf "rootfs=%s boot=%s exit=%s %s\n" "$rootfs" "$i" "$code" "$(echo "$out" | tail -1)"
+              done
             done
           ' | tee /tmp/linux-kvm-boots.log
 
@@ -52,7 +52,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: linux-kvm-controls-log
+          name: linux-kvm-controls-log2
           path: |
             /tmp/linux-kvm-controls.log
             /tmp/linux-kvm-boots.log
