@@ -666,4 +666,4 @@ Rust helper 已用精簡 guest 重跑上表的掛載和 vsock 測試，步驟見
 
 [VM 效能量測](vm-benchmarks.md) 已在 Apple Silicon 對空命令、rustfmt、Cargo 完整建置、還原快取與同一次開機連跑五次各測量 30 輪。合成 Cargo 專案還原快取後，總時間中位數從 636 ms 降至 408 ms。另以正式專案流程量測，包含快照與驗證成本時，單次建置中位耗時為關閉快取 562 ms、未命中 639 ms、命中 343 ms。修正 guest 開機時差後，連建五次合計中位數為 711 ms，30 輪都只編譯一次。正式執行路徑仍使用一次性 VM。
 
-Linux KVM 仍需獨立驗證。執行 VM 測試時，將跳過和通過分開。後續需補測主機與 guest 暫存空間的峰值、閒置資源及跨終端撤權。現有結果無法推論其他 CLI 的相容性或跨平台隔離保證。
+Linux KVM 已於 2027-01-02 通過 [M1 驗收](../plans/linux-kvm-validation.md#linux-kvm-驗收紀錄)，量測見 [Linux KVM 實測](vm-benchmarks.md#linux-kvm-實測)。執行 VM 測試時，將跳過和通過分開。後續需補測主機與 guest 暫存空間的峰值、閒置資源及跨終端撤權。現有結果無法推論其他 CLI 的相容性或跨平台隔離保證。

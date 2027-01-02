@@ -1,0 +1,53 @@
+name: Linux KVM benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Rounds per case
+        default: "30"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable /dev/kvm
+        run: sudo chmod a+rw /dev/kvm
+
+      - uses: nixbuild/nix-quick-install-action@v36
+
+      - name: Run benchmarks
+        env:
+          CAPOS_BENCH_ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -euo pipefail
+          nix develop --command bash -c '
+            set -euo pipefail
+            echo "commit: $(git rev-parse HEAD)"
+            uname -mrs
+            grep -m1 "model name" /proc/cpuinfo
+            rustc --version
+            cargo --version
+            readlink -f "$CAPOS_LIBKRUN" || true
+            just linux-bench "$CAPOS_BENCH_ROUNDS"
+            just linux-profile-bench "$CAPOS_BENCH_ROUNDS"
+            just bench-report "$CAPOS_BENCH_ROUNDS"
+          ' 2>&1 | tee /tmp/linux-bench.log
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-bench-results
+          path: |
+            target/bench-vm.csv
+            target/bench-profiles.csv
+            /tmp/linux-bench.log
+          if-no-files-found: ignore

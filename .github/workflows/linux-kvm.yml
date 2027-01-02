@@ -1,0 +1,77 @@
+name: Linux KVM
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - docs/**
+      - plans/**
+      - README.md
+  pull_request:
+    paths-ignore:
+      - docs/**
+      - plans/**
+      - README.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vm:
+    name: VM acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable /dev/kvm
+        run: |
+          ls -l /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          python3 -c 'import os, fcntl; fd = os.open("/dev/kvm", os.O_RDWR); print("KVM API", fcntl.ioctl(fd, 0xAE00)); os.close(fd)'
+
+      - uses: nixbuild/nix-quick-install-action@v36
+
+      - name: Run linux-vm-test
+        run: nix develop --command just linux-vm-test
+
+  npm:
+    name: npm image tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable /dev/kvm
+        run: sudo chmod a+rw /dev/kvm
+
+      - uses: nixbuild/nix-quick-install-action@v36
+
+      - name: Run npm tests
+        run: |
+          nix develop --command bash -c '
+            set -euo pipefail
+            nix build .#guest-rootfs-npm --out-link target/guest-rootfs-npm
+            CAPOS_ROOTFS="$PWD/target/guest-rootfs-npm" cargo test --locked -p capos --test npm -- --ignored --test-threads=1
+          '
+
+  pip:
+    name: pip image tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable /dev/kvm
+        run: sudo chmod a+rw /dev/kvm
+
+      - uses: nixbuild/nix-quick-install-action@v36
+
+      - name: Run pip tests
+        run: |
+          nix develop --command bash -c '
+            set -euo pipefail
+            nix build .#guest-rootfs-pip --out-link target/guest-rootfs-pip
+            CAPOS_ROOTFS="$PWD/target/guest-rootfs-pip" cargo test --locked -p capos --test pip -- --ignored --test-threads=1
+          '
